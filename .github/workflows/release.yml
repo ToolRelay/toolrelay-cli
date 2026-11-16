@@ -1,0 +1,117 @@
+name: release
+
+# Every push to main is a merged pull request. semantic-release decides the
+# version from the commit messages (patch bumps during beta) and creates the
+# tag and the GitHub Release; each system's archive is then built and attached:
+# `toolrelay` and the `palimp-drived` of the version in PALIMP_VERSION, which
+# this repository reads from ToolRelay's private release-artifacts bucket
+# through an OIDC role only its main branch can assume (decision 0035). No
+# secret is stored here.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.semantic.outputs.published }}
+      version: ${{ steps.semantic.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - id: semantic
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          before=$(git tag --list 'v*' | sort -V | tail -1)
+          npx --yes semantic-release@25.0.9
+          git fetch --tags --quiet
+          after=$(git tag --list 'v*' | sort -V | tail -1)
+          if [ -n "$after" ] && [ "$after" != "$before" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "version=${after#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: write # attaches the archive
+      id-token: write # the artifacts role
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Set the version
+        run: |
+          sed -i.bak 's/^version = ".*"/version = "'"$VERSION"'"/' Cargo.toml && rm Cargo.toml.bak
+          cargo update --workspace
+      - run: cargo build --release --locked
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.ARTIFACTS_ROLE_ARN }}
+          aws-region: ${{ vars.ARTIFACTS_AWS_REGION }}
+      - name: Package with palimp-drived
+        env:
+          BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
+        run: |
+          palimp=$(tr -d ' \n' < PALIMP_VERSION)
+          name="toolrelay-$VERSION-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          src="s3://$BUCKET/palimp-drived/v$palimp/${{ matrix.target }}"
+          aws s3 cp --only-show-errors "$src/palimp-drived" "dist/$name/palimp-drived"
+          aws s3 cp --only-show-errors "$src/palimp-drived.sha256" dist/palimp-drived.sha256
+          expected=$(cut -d' ' -f1 dist/palimp-drived.sha256)
+          if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          actual=$($sum "dist/$name/palimp-drived" | cut -d' ' -f1)
+          [ "$expected" = "$actual" ] || { echo "palimp-drived checksum differs" >&2; exit 1; }
+          cp target/release/toolrelay README.md "dist/$name/"
+          chmod +x "dist/$name/toolrelay" "dist/$name/palimp-drived"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          $sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          gh release upload "v$VERSION" "$name.tar.gz" "$name.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+
+  installer:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: gh release upload "v${{ needs.release.outputs.version }}" install.sh --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,39 @@
+[package]
+name = "toolrelay"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The ToolRelay command line: sign in and mount workspace drives on your own computer."
+repository = "https://github.com/ToolRelay/toolrelay-cli"
+publish = false
+
+[[bin]]
+name = "toolrelay"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+open = "5"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "process", "fs", "net", "io-util"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
