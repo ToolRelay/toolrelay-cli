@@ -35,6 +35,21 @@ pub struct MountToken {
     pub drive: Uuid,
     pub write: bool,
     pub endpoint: String,
+    /// One-hour S3 credentials for this drive's data; absent where the
+    /// environment does not offer desktop mounts.
+    pub storage: Option<Storage>,
+}
+
+/// Short-lived S3 credentials limited to one drive (`DriveMountStorage`).
+#[derive(Debug, Deserialize)]
+pub struct Storage {
+    pub bucket: String,
+    pub region: String,
+    pub root: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+    pub expires_at: u64,
 }
 
 fn api(env: &Environment, path: &str) -> String {

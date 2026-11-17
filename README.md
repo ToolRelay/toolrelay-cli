@@ -36,15 +36,20 @@ toolrelay logout
   `credentials.json` in the command line's directory, readable only by you
   (`~/.config/toolrelay` on Linux, `~/Library/Application Support/toolrelay`
   on macOS). It lasts a day; then run `toolrelay login` again.
-- **Mounting** asks ToolRelay for a drive token for this computer. It lasts
-  10 minutes, carries your access to the workspace's knowledge (read, or read
-  and write), and shows your changes as made by you from this device. The
-  command line renews it while the mount runs, so removing your access takes
-  effect within 10 minutes.
-- The mount is served by `palimp-drived`, which talks only to ToolRelay's
-  drive endpoint over TLS with that token. It holds no storage credentials:
-  content is read and written through the service. Saves made offline wait in
-  a local journal and are sent when the computer is back online.
+- **Mounting** asks ToolRelay for a drive token and storage credentials for
+  this computer. The token lasts 10 minutes, carries your access to the
+  workspace's knowledge (read, or read and write), and shows your changes as
+  made by you from this device. The storage credentials last an hour and
+  reach only this workspace's drive in ToolRelay's storage (Amazon S3,
+  Frankfurt): reading it, and adding new content when you may write. The
+  command line renews both while the mount runs, so removing your access
+  takes effect within an hour at most.
+- The mount is served by `palimp-drived`. It reads and writes file content
+  straight to storage and sends every change to ToolRelay's drive endpoint
+  over TLS, which records it. It never reads AWS credentials of your own.
+  Kept on this computer: the token and credentials files (readable only by
+  you), a chunk cache of up to 2 GiB, and a journal where saves made offline
+  wait until the computer is back online.
 
 ## Build
 

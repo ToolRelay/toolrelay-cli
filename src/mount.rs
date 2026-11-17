@@ -1,7 +1,8 @@
 //! Mounting a workspace's drive: the command line writes `palimp-drived`'s
-//! configuration in service mode (no storage credentials on this computer),
-//! keeps a fresh 10-minute token in the mount's token file, and runs the
-//! mount in the foreground until Ctrl-C.
+//! configuration, keeps a fresh 10-minute token in the mount's token file and
+//! one-hour S3 credentials for this drive alone in its credentials file, and
+//! runs the mount in the foreground until Ctrl-C. Content goes straight to
+//! and from storage; changes are committed through ToolRelay's drive endpoint.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
-use crate::api::{self, MountToken};
+use crate::api::{self, MountToken, Storage};
 use crate::auth;
 use crate::env::Environment;
 use crate::store;
@@ -65,8 +66,38 @@ fn quoted(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-fn config(state: &Path, name: &str, token: &MountToken, token_file: &Path) -> Result<String> {
+/// The credentials file `palimp-drived` re-reads when it changes.
+fn credentials_json(storage: &Storage) -> Vec<u8> {
+    serde_json::json!({
+        "access_key_id": storage.access_key_id,
+        "secret_access_key": storage.secret_access_key,
+        "session_token": storage.session_token,
+        "expires_at": storage.expires_at,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// When the earlier of the token and the credentials expires.
+fn expiry(token: &MountToken) -> u64 {
+    token
+        .storage
+        .as_ref()
+        .map_or(token.expires_at, |s| s.expires_at.min(token.expires_at))
+}
+
+fn config(
+    state: &Path,
+    name: &str,
+    token: &MountToken,
+    token_file: &Path,
+    credentials_file: &Path,
+) -> Result<String> {
     let (uid, gid) = owner();
+    let storage = token
+        .storage
+        .as_ref()
+        .context("this ToolRelay environment does not offer desktop mounts yet")?;
     Ok(format!(
         "# Written by toolrelay drive mount; rewritten on every mount.
 [daemon]
@@ -76,7 +107,10 @@ committers = []
 chunk_cache_gib = 2
 
 [stores.data]
-url = \"service://\"
+url = {url}
+root = {root}
+region = {region}
+credentials_file = {credentials_file}
 
 [[mount]]
 name = {name}
@@ -91,6 +125,10 @@ spool_gib = 5
         name = quoted(name),
         drive = token.drive,
         token_file = quoted(&token_file.display().to_string()),
+        url = quoted(&format!("s3://{}", storage.bucket)),
+        root = quoted(&storage.root),
+        region = quoted(&storage.region),
+        credentials_file = quoted(&credentials_file.display().to_string()),
     ))
 }
 
@@ -113,12 +151,14 @@ pub async fn mount(
     let token_file = state.join("token");
     let access = auth::access_token(env, client).await?;
     let token = api::mount_token(env, client, &access, workspace, device, !read_only).await?;
-    store::write_private(&token_file, token.token.as_bytes())?;
+    let credentials_file = state.join("storage.json");
     let config_file = state.join("drived.toml");
-    store::write_private(
-        &config_file,
-        config(&state, &name, &token, &token_file)?.as_bytes(),
-    )?;
+    let text = config(&state, &name, &token, &token_file, &credentials_file)?;
+    store::write_private(&token_file, token.token.as_bytes())?;
+    if let Some(storage) = &token.storage {
+        store::write_private(&credentials_file, &credentials_json(storage))?;
+    }
+    store::write_private(&config_file, text.as_bytes())?;
     let transport = if cfg!(target_os = "linux") {
         "mount"
     } else {
@@ -144,7 +184,7 @@ pub async fn mount(
         .kill_on_drop(false)
         .spawn()
         .context("starting palimp-drived; reinstall the command line if it is missing")?;
-    let mut expires_at = token.expires_at;
+    let mut expires_at = expiry(&token);
     loop {
         let wait = expires_at.saturating_sub(store::now() + RENEW_BEFORE);
         tokio::select! {
@@ -165,8 +205,12 @@ pub async fn mount(
             () = tokio::time::sleep(Duration::from_secs(wait)) => {
                 match renew(env, client, workspace, device, !read_only).await {
                     Ok(next) => {
+                        // Credentials first: a new token never runs ahead of them.
+                        if let Some(storage) = &next.storage {
+                            store::write_private(&credentials_file, &credentials_json(storage))?;
+                        }
                         store::write_private(&token_file, next.token.as_bytes())?;
-                        expires_at = next.expires_at;
+                        expires_at = expiry(&next);
                     }
                     Err(e) => {
                         // Offline or signed out: the mount keeps working from its
@@ -232,4 +276,68 @@ pub fn unmount(dir: &Path) -> Result<()> {
         bail!("could not unmount {}", dir.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn token(storage: bool) -> MountToken {
+        MountToken {
+            token: "t".into(),
+            expires_at: 2_000,
+            drive: Uuid::from_u128(1),
+            write: true,
+            endpoint: "https://drive.preview.toolrelay.ai:7443".into(),
+            storage: storage.then(|| Storage {
+                bucket: "toolrelay-preview-1-palimp".into(),
+                region: "eu-central-1".into(),
+                root: "data".into(),
+                access_key_id: "AKIA".into(),
+                secret_access_key: "s".into(),
+                session_token: "st".into(),
+                expires_at: 1_500,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_daemon_reads_s3_with_the_renewed_credentials_file() {
+        let state = Path::new("/state");
+        let text = config(
+            state,
+            "w-1",
+            &token(true),
+            &state.join("token"),
+            &state.join("storage.json"),
+        )
+        .unwrap();
+        assert!(text.contains("url = \"s3://toolrelay-preview-1-palimp\""));
+        assert!(text.contains("root = \"data\""));
+        assert!(text.contains("region = \"eu-central-1\""));
+        assert!(text.contains("credentials_file = \"/state/storage.json\""));
+        assert!(text.contains("endpoint = \"https://drive.preview.toolrelay.ai:7443\""));
+        assert!(text.contains("committers = []"));
+        assert!(!text.contains("service://"));
+        // Renewal follows the earlier expiry.
+        assert_eq!(expiry(&token(true)), 1_500);
+        assert_eq!(expiry(&token(false)), 2_000);
+        // Without storage the environment offers no desktop mounts.
+        assert!(
+            config(
+                state,
+                "w-1",
+                &token(false),
+                &state.join("t"),
+                &state.join("s")
+            )
+            .is_err()
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&credentials_json(token(true).storage.as_ref().unwrap()))
+                .unwrap();
+        assert_eq!(json["expires_at"], 1_500);
+        assert_eq!(json["session_token"], "st");
+    }
 }
