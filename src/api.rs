@@ -1,7 +1,7 @@
 //! The ToolRelay API calls the command line makes, with the signed-in
 //! person's native bearer token.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -52,11 +52,29 @@ pub struct Storage {
     pub expires_at: u64,
 }
 
-fn api(env: &Environment, path: &str) -> String {
+pub fn api(env: &Environment, path: &str) -> String {
     format!("{}/api/v1/{path}", env.origin)
 }
 
-async fn problem(reply: reqwest::Response) -> anyhow::Error {
+/// ToolRelay refused the caller access (403): a grant they lack, or a device
+/// that is revoked or no longer theirs.
+#[derive(Debug)]
+pub struct Denied(pub String);
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "you don't have access to that ({})", self.0)
+    }
+}
+
+impl std::error::Error for Denied {}
+
+/// Whether `error` is ToolRelay refusing access.
+pub fn denied(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Denied>().is_some()
+}
+
+pub async fn problem(reply: reqwest::Response) -> anyhow::Error {
     let status = reply.status();
     let body = reply.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&body)
@@ -65,7 +83,7 @@ async fn problem(reply: reqwest::Response) -> anyhow::Error {
         .unwrap_or_default();
     match status.as_u16() {
         401 => anyhow::anyhow!("your sign-in is not accepted; run `toolrelay login`"),
-        403 => anyhow::anyhow!("you don't have access to that ({code})"),
+        403 => Denied(code).into(),
         404 => anyhow::anyhow!("not found ({code})"),
         _ => anyhow::anyhow!("ToolRelay answered {status} {code}"),
     }
@@ -90,33 +108,116 @@ pub async fn workspaces(
     serde_json::from_value(items).context("the workspace list")
 }
 
-/// A mount token for `workspace`; with `write`, asks for the write grant and
-/// falls back to read-only when the person has only read access.
-pub async fn mount_token(
+/// One of the person's devices (`listMyDevices`).
+#[derive(Debug, Deserialize)]
+pub struct Device {
+    pub id: Uuid,
+    pub workspace: DeviceWorkspace,
+    pub name: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeviceWorkspace {
+    pub id: Uuid,
+    pub name: Option<String>,
+}
+
+/// The person's active devices, lapsed ones too, in every workspace, newest
+/// first.
+pub async fn devices(
+    env: &Environment,
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<Vec<Device>> {
+    let reply = client
+        .get(api(env, "devices"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if !reply.status().is_success() {
+        return Err(problem(reply).await);
+    }
+    let value: serde_json::Value = reply.json().await?;
+    serde_json::from_value(value["items"].clone()).context("the device list")
+}
+
+/// A device identity or grant as the workspace holds it.
+#[derive(Debug, Deserialize)]
+pub struct Lease {
+    pub version: u64,
+    pub expires_unix: u64,
+    /// `active`, `revoked` or `deleted`.
+    pub status: String,
+}
+
+/// The capability record `key` of `workspace` in `table` (`identity` or
+/// `grant`; `readWorkspaceCapability`). `None` when the caller cannot see it:
+/// the workspace removed it, or it was never theirs (a member reads 403, an
+/// owner nothing).
+pub async fn capability(
     env: &Environment,
     client: &reqwest::Client,
     token: &str,
     workspace: Uuid,
-    device: Uuid,
-    write: bool,
-) -> Result<MountToken> {
-    let url = api(env, &format!("workspaces/{workspace}/drive/mount-token"));
-    let ask = |write: bool| {
-        client
-            .post(&url)
-            .bearer_auth(token)
-            .json(&json!({"device": device, "write": write}))
-            .send()
-    };
-    let mut reply = ask(write).await?;
-    if write && reply.status() == reqwest::StatusCode::FORBIDDEN {
-        reply = ask(false).await?;
-    }
-    if reply.status() == reqwest::StatusCode::NOT_FOUND {
-        bail!("{} does not offer drive mounts yet", env.name);
+    table: &str,
+    key: Uuid,
+) -> Result<Option<Lease>> {
+    let reply = client
+        .get(api(
+            env,
+            &format!("workspaces/{workspace}/capabilities/{table}/{key}"),
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if reply.status() == reqwest::StatusCode::FORBIDDEN {
+        return Ok(None);
     }
     if !reply.status().is_success() {
         return Err(problem(reply).await);
     }
-    Ok(reply.json().await?)
+    let value: serde_json::Value = reply.json().await?;
+    let record = &value["value"]["value"];
+    if record.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::from_value(record.clone()).context("the capability record")?,
+    ))
+}
+
+/// Applies `change` to the capability record `key` at `expected_version`
+/// (0 creates it; `changeWorkspaceCapability`) and returns its new version.
+pub async fn change_capability(
+    env: &Environment,
+    client: &reqwest::Client,
+    token: &str,
+    workspace: Uuid,
+    key: Uuid,
+    expected_version: u64,
+    change: serde_json::Value,
+) -> Result<u64> {
+    let operation = Uuid::new_v4();
+    let reply = client
+        .post(api(env, &format!("workspaces/{workspace}/capabilities")))
+        .bearer_auth(token)
+        .header("Idempotency-Key", operation.to_string())
+        .header("If-Match", format!("\"{expected_version}\""))
+        .json(&json!({
+            "operation": operation,
+            "key": key,
+            "expected_version": expected_version,
+            "change": change,
+        }))
+        .send()
+        .await?;
+    if !reply.status().is_success() {
+        return Err(problem(reply).await);
+    }
+    let value: serde_json::Value = reply.json().await?;
+    value["value"]["version"]
+        .as_u64()
+        .context("the capability change was not confirmed")
 }

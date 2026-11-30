@@ -1,12 +1,11 @@
 //! What the command line keeps on this computer, in its own directory:
 //! the sign-in (`credentials.json`, readable only by you), this computer's
-//! device ID, and each mount's state.
+//! device in each workspace it mounts (`devices/`), and each mount's state.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// `~/.config/toolrelay` (Linux), `~/Library/Application Support/toolrelay`
 /// (macOS), `%APPDATA%\toolrelay` (Windows); `TOOLRELAY_HOME` overrides it.
@@ -76,20 +75,6 @@ pub fn forget_credentials() -> Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
-}
-
-/// This computer's device ID, made once. Changes from here show in a
-/// workspace's change log as made `via device:<id>`.
-pub fn device_id() -> Result<Uuid> {
-    let path = home()?.join("device");
-    if let Ok(text) = std::fs::read_to_string(&path)
-        && let Ok(id) = text.trim().parse()
-    {
-        return Ok(id);
-    }
-    let id = Uuid::new_v4();
-    write_private(&path, id.to_string().as_bytes())?;
-    Ok(id)
 }
 
 /// Unix seconds now.

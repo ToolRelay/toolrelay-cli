@@ -3,6 +3,7 @@
 
 mod api;
 mod auth;
+mod device;
 mod env;
 mod mount;
 mod store;
@@ -35,6 +36,8 @@ enum Command {
     Logout,
     /// List the workspaces you can mount.
     Workspaces,
+    /// List your devices: the computers that mount your workspaces' drives.
+    Devices,
     /// Workspace drives on this computer.
     #[command(subcommand)]
     Drive(Drive),
@@ -51,6 +54,10 @@ enum Drive {
         /// Mount read-only even when you may edit.
         #[arg(long)]
         read_only: bool,
+        /// This computer's name if the mount enrolls it as a device of the
+        /// workspace; its host name by default.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Unmount a drive whose `toolrelay drive mount` was closed.
     Unmount { dir: PathBuf },
@@ -92,6 +99,8 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Login => {
             auth::login(&env, &client).await?;
+            device::revoke_all(&env, &client).await?;
+            device::forget_all()?;
             eprintln!("Signed in to {}.", env.name);
         }
         Command::Logout => {
@@ -104,13 +113,26 @@ async fn main() -> Result<()> {
                 println!("{}  {}", w.id, w.label());
             }
         }
+        Command::Devices => {
+            let token = auth::access_token(&env, &client).await?;
+            for d in api::devices(&env, &client, &token).await? {
+                let workspace = d.workspace.name.unwrap_or(d.workspace.id.to_string());
+                let used = d.last_used_at.as_deref().unwrap_or("never");
+                println!(
+                    "{}  {}  in {workspace}  enrolled {}  last used {used}",
+                    d.id, d.name, d.created_at
+                );
+            }
+        }
         Command::Drive(Drive::Mount {
             workspace,
             dir,
             read_only,
+            name,
         }) => {
             let id = workspace_id(&env, &client, &workspace).await?;
-            mount::mount(&env, &client, id, &dir, read_only).await?;
+            let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
+            mount::mount(&env, &client, id, &dir, read_only, &name).await?;
         }
         Command::Drive(Drive::Unmount { dir }) => mount::unmount(&dir)?,
     }

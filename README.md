@@ -23,6 +23,7 @@ toolrelay login                              # sign in with your browser
 toolrelay workspaces                         # the workspaces you can mount
 toolrelay drive mount "My workspace" ~/tr    # mount at an empty folder; Ctrl-C unmounts
 toolrelay drive mount <workspace-id> ~/tr --read-only
+toolrelay devices                            # the computers that mount your workspaces
 toolrelay drive unmount ~/tr                 # after closing the terminal of a mount
 toolrelay logout
 ```
@@ -36,8 +37,21 @@ toolrelay logout
   `credentials.json` in the command line's directory, readable only by you
   (`~/.config/toolrelay` on Linux, `~/Library/Application Support/toolrelay`
   on macOS). It lasts a day; then run `toolrelay login` again.
-- **Mounting** asks ToolRelay for a drive token and storage credentials for
-  this computer. The token lasts 10 minutes, carries your access to the
+- **Devices:** the first mount of a workspace enrolls this computer as one of
+  your devices there, named after its host name (`--name` picks another). It
+  makes an Ed25519 key, kept in `devices/<workspace>.json` in the command
+  line's directory and readable only by you, and grants the device the
+  workspace's knowledge (read, or read and write, as your access allows). A
+  device and its grant last a day; each mount renews them, a lapsed device
+  too. ToolRelay removes a device a week after it lapsed; the next mount then
+  enrolls a new one. The Console's Devices page lists and revokes your
+  devices; `toolrelay devices` lists them. A revoked device stays revoked
+  until you run `toolrelay login` again, which revokes this computer's
+  devices and enrolls new ones on the next mounts.
+- **Mounting** asks ToolRelay for a drive token and storage credentials as
+  this computer's device: the request carries a five-minute token of the
+  device, which your sign-in and a proof of the device's key obtain, and a
+  proof of the key (DPoP) bound to that token. The drive token lasts 10 minutes, carries your access to the
   workspace's knowledge (read, or read and write), and shows your changes as
   made by you from this device. The storage credentials last an hour and
   reach only this workspace's drive in ToolRelay's storage (Amazon S3,
