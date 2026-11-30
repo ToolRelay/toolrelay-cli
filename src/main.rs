@@ -99,6 +99,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Login => {
             auth::login(&env, &client).await?;
+            device::revoke_all(&env, &client).await?;
             device::forget_all()?;
             eprintln!("Signed in to {}.", env.name);
         }

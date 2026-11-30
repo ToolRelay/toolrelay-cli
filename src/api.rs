@@ -124,7 +124,8 @@ pub struct DeviceWorkspace {
     pub name: Option<String>,
 }
 
-/// The person's active devices, in every workspace, newest first.
+/// The person's active devices, lapsed ones too, in every workspace, newest
+/// first.
 pub async fn devices(
     env: &Environment,
     client: &reqwest::Client,
@@ -142,31 +143,38 @@ pub async fn devices(
     serde_json::from_value(value["items"].clone()).context("the device list")
 }
 
-/// A device identity as the workspace holds it.
+/// A device identity or grant as the workspace holds it.
 #[derive(Debug, Deserialize)]
-pub struct Identity {
+pub struct Lease {
     pub version: u64,
     pub expires_unix: u64,
     /// `active`, `revoked` or `deleted`.
     pub status: String,
 }
 
-/// The device identity `key` of `workspace` (`readWorkspaceCapability`).
-pub async fn identity(
+/// The capability record `key` of `workspace` in `table` (`identity` or
+/// `grant`; `readWorkspaceCapability`). `None` when the caller cannot see it:
+/// the workspace removed it, or it was never theirs (a member reads 403, an
+/// owner nothing).
+pub async fn capability(
     env: &Environment,
     client: &reqwest::Client,
     token: &str,
     workspace: Uuid,
+    table: &str,
     key: Uuid,
-) -> Result<Option<Identity>> {
+) -> Result<Option<Lease>> {
     let reply = client
         .get(api(
             env,
-            &format!("workspaces/{workspace}/capabilities/identity/{key}"),
+            &format!("workspaces/{workspace}/capabilities/{table}/{key}"),
         ))
         .bearer_auth(token)
         .send()
         .await?;
+    if reply.status() == reqwest::StatusCode::FORBIDDEN {
+        return Ok(None);
+    }
     if !reply.status().is_success() {
         return Err(problem(reply).await);
     }
@@ -176,7 +184,7 @@ pub async fn identity(
         return Ok(None);
     }
     Ok(Some(
-        serde_json::from_value(record.clone()).context("the device identity")?,
+        serde_json::from_value(record.clone()).context("the capability record")?,
     ))
 }
 

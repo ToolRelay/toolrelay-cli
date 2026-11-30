@@ -8,8 +8,11 @@
 //! device and a DPoP proof of the key, never with the person's own sign-in.
 //!
 //! The workspace bounds a device and its grants to a day; the command line
-//! renews the device and makes a fresh grant while it mounts. A device the
-//! person revoked stays revoked until they sign in again (`toolrelay login`).
+//! renews both in place while it mounts, a lapsed device too. A grant the
+//! workspace refuses to renew is made anew. The workspace removes a device a
+//! week after its lease ends; the next mount then enrolls a new one. A device
+//! the person revoked stays revoked until they sign in again (`toolrelay
+//! login`), which revokes this computer's devices and forgets them.
 
 use std::path::{Path, PathBuf};
 
@@ -66,13 +69,83 @@ pub struct Device {
     record: Record,
 }
 
+/// What a mount does with a device or grant, given how the workspace holds it.
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// More than half its lease is left.
+    Keep,
+    /// Active, with less than half its lease left or lapsed: renew in place.
+    Renew,
+    /// The workspace no longer has it: make a new one.
+    Make,
+    /// Revoked or deleted.
+    Ended,
+}
+
+fn step(found: Option<&api::Lease>, now: u64) -> Step {
+    match found {
+        None => Step::Make,
+        Some(lease) if lease.status != "active" => Step::Ended,
+        Some(lease) if lease.expires_unix >= now + RENEW_BELOW => Step::Keep,
+        Some(_) => Step::Renew,
+    }
+}
+
 /// `devices/` in the command line's directory.
 fn dir() -> Result<PathBuf> {
     Ok(store::home()?.join("devices"))
 }
 
-/// Forgets every device of this computer, as signing in again does: the
-/// next mount of each workspace enrolls a new one.
+/// Revokes every device of this computer that the signed-in person can
+/// revoke, as signing in again does. A device another person enrolled, or
+/// one the workspace removed, is left as it is.
+pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<()> {
+    let entries = match std::fs::read_dir(dir()?) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let access = auth::access_token(env, client).await?;
+    for entry in entries {
+        let path = entry?.path();
+        let Some(workspace) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        let Ok(Some((_, record))) = load(&path) else {
+            continue;
+        };
+        let revoked = async {
+            let found =
+                api::capability(env, client, &access, workspace, "identity", record.identity)
+                    .await?;
+            match found {
+                Some(lease) if lease.status == "active" => api::change_capability(
+                    env,
+                    client,
+                    &access,
+                    workspace,
+                    record.identity,
+                    lease.version,
+                    json!({"action": "revoke_identity"}),
+                )
+                .await
+                .map(drop),
+                _ => Ok(()),
+            }
+        };
+        if let Err(e) = revoked.await {
+            eprintln!("Could not revoke this computer's device in workspace {workspace}: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+/// Forgets every device of this computer: the next mount of each workspace
+/// enrolls a new one.
 pub fn forget_all() -> Result<()> {
     match std::fs::remove_dir_all(dir()?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -149,8 +222,9 @@ fn jws(key: &SigningKey, header: &serde_json::Value, claims: &serde_json::Value)
 }
 
 impl Device {
-    /// The device of `workspace` on this computer, enrolled (as `name`) on
-    /// its first mount and renewed when it has less than half a day left.
+    /// The device of `workspace` on this computer, renewed when less than
+    /// half its lease is left, or enrolled (as `name`) when the workspace has
+    /// none of this computer's.
     pub async fn open(
         env: &Environment,
         client: &reqwest::Client,
@@ -159,43 +233,16 @@ impl Device {
     ) -> Result<Device> {
         let path = dir()?.join(format!("{workspace}.json"));
         let access = auth::access_token(env, client).await?;
-        if let Some((key, mut record)) = load(&path)? {
-            let found = api::identity(env, client, &access, workspace, record.identity).await;
-            let identity = match found {
-                Ok(Some(identity)) if identity.status == "active" => identity,
-                Ok(_) => bail!(
-                    "this computer's device was revoked in this workspace; \
-                     run `toolrelay login` to enroll it again"
-                ),
-                Err(e) if api::denied(&e) => bail!(
-                    "this computer's device is no longer yours in this workspace; \
-                     run `toolrelay login` to enroll it again"
-                ),
-                Err(e) => return Err(e),
+        if let Some((key, record)) = load(&path)? {
+            let mut device = Device {
+                workspace,
+                path: path.clone(),
+                key,
+                record,
             };
-            if identity.expires_unix > store::now() + 60 {
-                record.version = identity.version;
-                record.expires_unix = identity.expires_unix;
-                let mut device = Device {
-                    workspace,
-                    path,
-                    key,
-                    record,
-                };
-                device.renew(env, client, &access).await?;
+            if device.renew(env, client, &access).await? {
                 return Ok(device);
             }
-            // Lapsed: it can no longer be renewed. Remove it and enroll anew.
-            let _ = api::change_capability(
-                env,
-                client,
-                &access,
-                workspace,
-                record.identity,
-                identity.version,
-                json!({"action": "delete_identity"}),
-            )
-            .await;
         }
         let key = new_key();
         let identity = Uuid::new_v4();
@@ -234,46 +281,61 @@ impl Device {
         })
     }
 
-    /// Extends the device's lease when less than half of it is left. A
-    /// revoked device stays revoked: this never enrolls a new one.
+    /// Extends the device's lease in place when less than half of it is
+    /// left, a lapsed one too. `false` when the workspace no longer has the
+    /// device; a revoked device is an error.
     async fn renew(
         &mut self,
         env: &Environment,
         client: &reqwest::Client,
         access: &str,
-    ) -> Result<()> {
-        if self.record.expires_unix >= store::now() + RENEW_BELOW {
-            return Ok(());
-        }
+    ) -> Result<bool> {
         // The workspace's version, not ours: a renewal whose reply was lost
         // has already moved it.
-        let current = api::identity(env, client, access, self.workspace, self.record.identity)
-            .await?
-            .context("this computer's device is gone from the workspace")?;
-        self.record.version = current.version;
-        self.record.expires_unix = current.expires_unix;
-        if current.expires_unix >= store::now() + RENEW_BELOW {
-            return save(&self.path, &self.record);
-        }
-        let expires_unix = store::now() + LEASE - CLOCK_SLACK;
-        self.record.version = api::change_capability(
+        let found = api::capability(
             env,
             client,
             access,
             self.workspace,
+            "identity",
             self.record.identity,
-            self.record.version,
-            json!({"action": "renew_identity", "expires_unix": expires_unix}),
         )
-        .await
-        .context("renewing this computer's device")?;
-        self.record.expires_unix = expires_unix;
-        save(&self.path, &self.record)
+        .await?;
+        let Some(current) = found else {
+            return Ok(false);
+        };
+        self.record.version = current.version;
+        self.record.expires_unix = current.expires_unix;
+        match step(Some(&current), store::now()) {
+            Step::Make | Step::Keep => {}
+            Step::Ended => bail!(
+                "this computer's device was revoked in this workspace; \
+                 run `toolrelay login` to enroll it again"
+            ),
+            Step::Renew => {
+                let expires_unix = store::now() + LEASE - CLOCK_SLACK;
+                self.record.version = api::change_capability(
+                    env,
+                    client,
+                    access,
+                    self.workspace,
+                    self.record.identity,
+                    current.version,
+                    json!({"action": "renew_identity", "expires_unix": expires_unix}),
+                )
+                .await
+                .context("renewing this computer's device")?;
+                self.record.expires_unix = expires_unix;
+            }
+        }
+        save(&self.path, &self.record)?;
+        Ok(true)
     }
 
     /// A grant of the knowledge scope `write` (or read) for the device,
-    /// made anew when the current one has less than half a day left; it lapses
-    /// with the device. A person without that access is denied.
+    /// renewed in place to the device's deadline when less than half a day is
+    /// left, or made anew when the workspace refuses that. A person without
+    /// that access is denied.
     async fn grant(
         &mut self,
         env: &Environment,
@@ -281,40 +343,86 @@ impl Device {
         access: &str,
         write: bool,
     ) -> Result<Uuid> {
-        self.renew(env, client, access).await?;
-        let current = if write {
-            &self.record.write
+        if self.record.expires_unix < store::now() + RENEW_BELOW
+            && !self.renew(env, client, access).await?
+        {
+            bail!("this computer's device is gone from the workspace");
+        }
+        let held = if write {
+            self.record.write.clone()
         } else {
-            &self.record.read
+            self.record.read.clone()
         };
-        if let Some(grant) = current
+        if let Some(grant) = &held
             && grant.expires_unix >= store::now() + RENEW_BELOW
         {
             return Ok(grant.key);
         }
-        let key = Uuid::new_v4();
         let expires_unix = self.record.expires_unix;
-        let mode = if write { "write" } else { "read" };
-        api::change_capability(
-            env,
-            client,
-            access,
-            self.workspace,
-            key,
-            0,
-            json!({
-                "action": "grant",
-                "identity": self.record.identity,
-                "scope": {"resource": "knowledge", "mode": mode},
-                "expires_unix": expires_unix,
-            }),
-        )
-        .await?;
-        let grant = Some(Grant { key, expires_unix });
+        let found = match &held {
+            Some(grant) => {
+                api::capability(env, client, access, self.workspace, "grant", grant.key).await?
+            }
+            None => None,
+        };
+        let kept = match (held, found) {
+            (Some(grant), Some(lease)) => match step(Some(&lease), store::now()) {
+                Step::Keep => Some(Grant {
+                    key: grant.key,
+                    expires_unix: lease.expires_unix,
+                }),
+                Step::Renew => {
+                    let renewed = api::change_capability(
+                        env,
+                        client,
+                        access,
+                        self.workspace,
+                        grant.key,
+                        lease.version,
+                        json!({"action": "renew_grant", "expires_unix": expires_unix}),
+                    )
+                    .await;
+                    match renewed {
+                        Ok(_) => Some(Grant {
+                            key: grant.key,
+                            expires_unix,
+                        }),
+                        Err(e) if api::denied(&e) => None,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Step::Make | Step::Ended => None,
+            },
+            _ => None,
+        };
+        let grant = match kept {
+            Some(grant) => grant,
+            None => {
+                let key = Uuid::new_v4();
+                let mode = if write { "write" } else { "read" };
+                api::change_capability(
+                    env,
+                    client,
+                    access,
+                    self.workspace,
+                    key,
+                    0,
+                    json!({
+                        "action": "grant",
+                        "identity": self.record.identity,
+                        "scope": {"resource": "knowledge", "mode": mode},
+                        "expires_unix": expires_unix,
+                    }),
+                )
+                .await?;
+                Grant { key, expires_unix }
+            }
+        };
+        let key = grant.key;
         if write {
-            self.record.write = grant;
+            self.record.write = Some(grant);
         } else {
-            self.record.read = grant;
+            self.record.read = Some(grant);
         }
         save(&self.path, &self.record)?;
         Ok(key)
@@ -468,5 +576,29 @@ mod tests {
         let (loaded, _) = load(&path).unwrap().unwrap();
         assert_eq!(public_key(&loaded), public_key(&key));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn lease(status: &str, expires_unix: u64) -> api::Lease {
+        api::Lease {
+            version: 3,
+            expires_unix,
+            status: status.into(),
+        }
+    }
+
+    #[test]
+    fn a_lapsed_device_or_grant_renews_and_a_removed_one_is_made_anew() {
+        let now = 1_000_000;
+        assert_eq!(step(None, now), Step::Make);
+        assert_eq!(
+            step(Some(&lease("active", now - 8 * LEASE)), now),
+            Step::Renew
+        );
+        assert_eq!(step(Some(&lease("active", now + 60)), now), Step::Renew);
+        assert_eq!(
+            step(Some(&lease("active", now + RENEW_BELOW)), now),
+            Step::Keep
+        );
+        assert_eq!(step(Some(&lease("revoked", now + LEASE)), now), Step::Ended);
     }
 }
