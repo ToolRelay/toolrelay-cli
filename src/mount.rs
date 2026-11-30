@@ -1,4 +1,5 @@
-//! Mounting a workspace's drive: the command line writes `palimp-drived`'s
+//! Mounting a workspace's drive: the command line asks for drive tokens as
+//! this computer's device of the workspace, writes `palimp-drived`'s
 //! configuration, keeps a fresh 10-minute token in the mount's token file and
 //! one-hour S3 credentials for this drive alone in its credentials file, and
 //! runs the mount in the foreground until Ctrl-C. Content goes straight to
@@ -11,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::api::{self, MountToken, Storage};
-use crate::auth;
+use crate::device::Device;
 use crate::env::Environment;
 use crate::store;
 
@@ -19,6 +20,12 @@ use crate::store;
 const RENEW_BEFORE: u64 = 240;
 /// After a failed renewal, try again after this long.
 const RETRY: Duration = Duration::from_secs(20);
+
+/// How long to wait before renewing a token or credentials that expire at
+/// `expires_at`, at `now` (Unix seconds).
+fn renew_in(expires_at: u64, now: u64) -> Duration {
+    Duration::from_secs(expires_at.saturating_sub(now + RENEW_BEFORE))
+}
 
 /// Where `palimp-drived` is: next to this program (as the installer puts
 /// it), else on `PATH`.
@@ -132,25 +139,44 @@ spool_gib = 5
     ))
 }
 
-/// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C.
+/// The first drive token: read and write when `write` and the person may
+/// edit, else read only.
+async fn first_token(
+    env: &Environment,
+    client: &reqwest::Client,
+    device: &mut Device,
+    write: bool,
+) -> Result<MountToken> {
+    if write {
+        match device.mount_token(env, client, true).await {
+            Err(e) if api::denied(&e) => {}
+            other => return other,
+        }
+    }
+    device.mount_token(env, client, false).await
+}
+
+/// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C; `name`
+/// names this computer if the mount enrolls it as a device.
 pub async fn mount(
     env: &Environment,
     client: &reqwest::Client,
     workspace: Uuid,
     dir: &Path,
     read_only: bool,
+    name: &str,
 ) -> Result<()> {
     let dir = std::path::absolute(dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     if std::fs::read_dir(&dir)?.next().is_some() {
         bail!("{} is not empty; mount into an empty folder", dir.display());
     }
-    let device = store::device_id()?;
+    let mut device = Device::open(env, client, workspace, name).await?;
     let name = format!("w-{}", &workspace.simple().to_string()[..12]);
     let state = store::home()?.join("mounts").join(&name);
     let token_file = state.join("token");
-    let access = auth::access_token(env, client).await?;
-    let token = api::mount_token(env, client, &access, workspace, device, !read_only).await?;
+    let token = first_token(env, client, &mut device, !read_only).await?;
+    let write = token.write;
     let credentials_file = state.join("storage.json");
     let config_file = state.join("drived.toml");
     let text = config(&state, &name, &token, &token_file, &credentials_file)?;
@@ -167,11 +193,7 @@ pub async fn mount(
     eprintln!(
         "Mounting workspace {workspace} at {} ({}). Press Ctrl-C to unmount.",
         dir.display(),
-        if token.write {
-            "read and write"
-        } else {
-            "read only"
-        }
+        if write { "read and write" } else { "read only" }
     );
     let mut child = tokio::process::Command::new(drived()?)
         .arg(transport)
@@ -186,7 +208,7 @@ pub async fn mount(
         .context("starting palimp-drived; reinstall the command line if it is missing")?;
     let mut expires_at = expiry(&token);
     loop {
-        let wait = expires_at.saturating_sub(store::now() + RENEW_BEFORE);
+        let wait = renew_in(expires_at, store::now());
         tokio::select! {
             status = child.wait() => {
                 let status = status?;
@@ -202,8 +224,8 @@ pub async fn mount(
                 }
                 return Ok(());
             }
-            () = tokio::time::sleep(Duration::from_secs(wait)) => {
-                match renew(env, client, workspace, device, !read_only).await {
+            () = tokio::time::sleep(wait) => {
+                match device.mount_token(env, client, write).await {
                     Ok(next) => {
                         // Credentials first: a new token never runs ahead of them.
                         if let Some(storage) = &next.storage {
@@ -222,17 +244,6 @@ pub async fn mount(
             }
         }
     }
-}
-
-async fn renew(
-    env: &Environment,
-    client: &reqwest::Client,
-    workspace: Uuid,
-    device: Uuid,
-    write: bool,
-) -> Result<MountToken> {
-    let access = auth::access_token(env, client).await?;
-    api::mount_token(env, client, &access, workspace, device, write).await
 }
 
 /// Asks the daemon to stop as SIGTERM does: it drains its journal (up to 30 s)
@@ -339,5 +350,14 @@ mod tests {
                 .unwrap();
         assert_eq!(json["expires_at"], 1_500);
         assert_eq!(json["session_token"], "st");
+    }
+
+    #[test]
+    fn tokens_are_renewed_four_minutes_before_they_expire() {
+        assert_eq!(renew_in(1_000, 400), Duration::from_secs(360));
+        assert_eq!(renew_in(1_000, 760), Duration::ZERO);
+        // Already late, or past expiry: renew now.
+        assert_eq!(renew_in(1_000, 900), Duration::ZERO);
+        assert_eq!(renew_in(1_000, 2_000), Duration::ZERO);
     }
 }
