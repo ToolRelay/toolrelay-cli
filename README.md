@@ -42,10 +42,12 @@ toolrelay logout
   makes an Ed25519 key, kept in `devices/<workspace>.json` in the command
   line's directory and readable only by you, and grants the device the
   workspace's knowledge (read, or read and write, as your access allows). A
-  device lasts a day; each mount renews it, and a mount after it lapsed
+  device and its grant last a day; each mount renews them, a lapsed device
+  too. ToolRelay removes a device a week after it lapsed; the next mount then
   enrolls a new one. The Console's Devices page lists and revokes your
   devices; `toolrelay devices` lists them. A revoked device stays revoked
-  until you run `toolrelay login` again.
+  until you run `toolrelay login` again, which revokes this computer's
+  devices and enrolls new ones on the next mounts.
 - **Mounting** asks ToolRelay for a drive token and storage credentials as
   this computer's device: the request carries a five-minute token of the
   device, which your sign-in and a proof of the device's key obtain, and a
