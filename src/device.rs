@@ -245,6 +245,16 @@ impl Device {
         if self.record.expires_unix >= store::now() + RENEW_BELOW {
             return Ok(());
         }
+        // The workspace's version, not ours: a renewal whose reply was lost
+        // has already moved it.
+        let current = api::identity(env, client, access, self.workspace, self.record.identity)
+            .await?
+            .context("this computer's device is gone from the workspace")?;
+        self.record.version = current.version;
+        self.record.expires_unix = current.expires_unix;
+        if current.expires_unix >= store::now() + RENEW_BELOW {
+            return save(&self.path, &self.record);
+        }
         let expires_unix = store::now() + LEASE - CLOCK_SLACK;
         self.record.version = api::change_capability(
             env,
