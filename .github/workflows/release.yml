@@ -1,7 +1,7 @@
 name: release
 
 # Every push to main is a merged pull request. semantic-release decides the
-# version from the commit messages (patch bumps during beta) and creates the
+# version from the commit messages (always a patch bump) and creates the
 # tag and the GitHub Release; each system's archive is then built and attached:
 # `toolrelay` and the `palimp-drived` of the version in PALIMP_VERSION, which
 # this repository reads from ToolRelay's private release-artifacts bucket
