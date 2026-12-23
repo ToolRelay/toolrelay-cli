@@ -79,7 +79,7 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
     let body = reply.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
-        .and_then(|v| v["code"].as_str().map(str::to_owned))
+        .and_then(|v| v["code"].as_str().map(crate::printable))
         .unwrap_or_default();
     match status.as_u16() {
         401 => anyhow::anyhow!("your sign-in is not accepted; run `{}`", env.login()),

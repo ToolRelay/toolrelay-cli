@@ -70,6 +70,18 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// `text` from outside this program, without what could steer the terminal or
+/// disguise a name: control, bidirectional and zero-width characters.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect()
+}
+
 async fn workspace_id(
     env: &env::Environment,
     client: &reqwest::Client,
@@ -86,7 +98,10 @@ async fn workspace_id(
         .collect();
     match found.as_slice() {
         [one] => Ok(one.id),
-        [] => bail!("no workspace named {given:?}; `toolrelay workspaces` lists them"),
+        [] => bail!(
+            "no workspace named {given:?}; `{}` lists them",
+            env.command("workspaces")
+        ),
         _ => bail!("several workspaces are named {given:?}; use its ID"),
     }
 }
@@ -112,7 +127,7 @@ async fn main() -> Result<()> {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
             for w in api::workspaces(&env, &client, &token).await? {
-                println!("{}  {}", w.id, w.label());
+                println!("{}  {}", w.id, printable(w.label()));
             }
         }
         Command::Devices => {
@@ -120,10 +135,13 @@ async fn main() -> Result<()> {
             let token = auth::access_token(&env, &client).await?;
             for d in api::devices(&env, &client, &token).await? {
                 let workspace = d.workspace.name.unwrap_or(d.workspace.id.to_string());
-                let used = d.last_used_at.as_deref().unwrap_or("never");
+                let workspace = printable(&workspace);
+                let used = printable(d.last_used_at.as_deref().unwrap_or("never"));
                 println!(
                     "{}  {}  in {workspace}  enrolled {}  last used {used}",
-                    d.id, d.name, d.created_at
+                    d.id,
+                    printable(&d.name),
+                    printable(&d.created_at)
                 );
             }
         }

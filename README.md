@@ -39,7 +39,9 @@ until it does, its commands say so and only `--env preview` works.
   and a redirect to `http://127.0.0.1:43821`. The session is kept in
   `credentials.json` in the command line's directory, readable only by you
   (`~/.config/toolrelay` on Linux, `~/Library/Application Support/toolrelay`
-  on macOS). It lasts a day; then run `toolrelay login` again.
+  on macOS). It lasts a day; then run `toolrelay login` again. Signing in
+  again ends the session it replaces, and `toolrelay logout` says so when
+  ToolRelay could not end the session.
 - **Devices:** the first mount of a workspace enrolls this computer as one of
   your devices there, named after its host name (`--name` picks another). It
   makes an Ed25519 key, kept in `devices/<environment>/<workspace>.json` in the

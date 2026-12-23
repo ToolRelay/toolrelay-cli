@@ -3,7 +3,8 @@
 //! On the first mount of a workspace the command line makes an Ed25519 key,
 //! enrolls its public half as a device of the signed-in person and grants it
 //! the knowledge scope of the mount (read, or read and write). The key and the
-//! device's records stay in `devices/<workspace>.json`, readable only by you.
+//! device's records stay in `devices/<environment>/<workspace>.json`, readable
+//! only by you.
 //! A drive token is then asked for with a short-lived capability token of the
 //! device and a DPoP proof of the key, never with the person's own sign-in.
 //!
@@ -48,7 +49,7 @@ struct Grant {
     expires_unix: u64,
 }
 
-/// What `devices/<workspace>.json` holds.
+/// What a device's file holds.
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     /// The Ed25519 private key's 32-byte seed, base64url.
@@ -91,30 +92,46 @@ fn step(found: Option<&api::Lease>, now: u64) -> Step {
     }
 }
 
-/// `devices/<environment>/` in the command line's directory.
-fn dir(env: &Environment) -> Result<PathBuf> {
-    Ok(store::home()?.join("devices").join(env.name))
+/// Where `env`'s devices are kept in the command line's directory `home`.
+fn dir(home: &Path, env: &Environment) -> PathBuf {
+    home.join("devices").join(env.name)
 }
 
-/// Revokes every device of this computer in `env` that the signed-in person can
-/// revoke, as signing in again does. A device another person enrolled, or
+/// The files of this computer's devices in `env`, by workspace. Releases
+/// before `--env production` kept preview's directly in `devices/`.
+fn records(home: &Path, env: &Environment) -> Result<Vec<(Uuid, PathBuf)>> {
+    let mut dirs = vec![dir(home, env)];
+    if env.name == "preview" {
+        dirs.push(home.join("devices"));
+    }
+    let mut found = Vec::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let workspace = path.file_stem().and_then(|s| s.to_str());
+            if let Some(workspace) = workspace.and_then(|s| s.parse().ok()) {
+                found.push((workspace, path));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Revokes every device of this computer in `env` that the signed-in person
+/// can revoke, as signing in again does. A device another person enrolled, or
 /// one the workspace removed, is left as it is.
 pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<()> {
-    let entries = match std::fs::read_dir(dir(env)?) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
+    let records = records(&store::home()?, env)?;
+    if records.is_empty() {
+        return Ok(());
+    }
     let access = auth::access_token(env, client).await?;
-    for entry in entries {
-        let path = entry?.path();
-        let Some(workspace) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<Uuid>().ok())
-        else {
-            continue;
-        };
+    for (workspace, path) in records {
         let Ok(Some((_, record))) = load(&path) else {
             continue;
         };
@@ -144,13 +161,13 @@ pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<(
     Ok(())
 }
 
-/// Forgets every device of this computer in `env`: the next mount of each workspace
-/// enrolls a new one.
+/// Forgets every device of this computer in `env`: the next mount of each
+/// workspace enrolls a new one.
 pub fn forget_all(env: &Environment) -> Result<()> {
-    match std::fs::remove_dir_all(dir(env)?) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
+    for (_, path) in records(&store::home()?, env)? {
+        std::fs::remove_file(path)?;
     }
+    Ok(())
 }
 
 /// A new Ed25519 key.
@@ -231,7 +248,7 @@ impl Device {
         workspace: Uuid,
         name: &str,
     ) -> Result<Device> {
-        let path = dir(env)?.join(format!("{workspace}.json"));
+        let path = dir(&store::home()?, env).join(format!("{workspace}.json"));
         let access = auth::access_token(env, client).await?;
         if let Some((key, record)) = load(&path)? {
             let mut device = Device {
@@ -577,6 +594,36 @@ mod tests {
         let (loaded, _) = load(&path).unwrap().unwrap();
         assert_eq!(public_key(&loaded), public_key(&key));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_finds_the_keys_older_releases_left_in_devices() {
+        let home = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
+        let preview = crate::env::by_name("preview").unwrap();
+        let production = Environment {
+            name: "production",
+            ..preview.clone()
+        };
+        let [old, new, other] = [1, 2, 3].map(Uuid::from_u128);
+        for (dir, workspace) in [
+            (home.join("devices"), old),
+            (dir(&home, &preview), new),
+            (dir(&home, &production), other),
+        ] {
+            store::write_private(&dir.join(format!("{workspace}.json")), b"{}").unwrap();
+        }
+        let workspaces = |env| {
+            let mut found: Vec<_> = records(&home, env)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.0)
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(workspaces(&preview), [old, new]);
+        assert_eq!(workspaces(&production), [other]);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn lease(status: &str, expires_unix: u64) -> api::Lease {

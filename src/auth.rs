@@ -38,7 +38,8 @@ struct TokenReply {
     expires_in: u64,
 }
 
-/// Signs in with the browser and keeps the session on this computer.
+/// Signs in with the browser, keeps the session on this computer and ends the
+/// one it replaces.
 pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Credentials> {
     let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
         .await
@@ -84,6 +85,8 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
         .context("the sign-in service refused the code")?
         .json()
         .await?;
+    // Read before it is replaced; an unreadable one cannot be revoked.
+    let replaced = store::load_credentials().ok().flatten();
     let credentials = Credentials {
         env: env.name.to_owned(),
         access_token: reply.access_token,
@@ -91,10 +94,19 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
         expires_at: store::now() + reply.expires_in,
     };
     store::save_credentials(&credentials)?;
+    if let Some(replaced) = replaced
+        && let Err(e) = revoke(client, &replaced).await
+    {
+        eprintln!(
+            "Could not end your earlier sign-in to {}: {e:#}. It ends by itself within a day.",
+            crate::printable(&replaced.env)
+        );
+    }
     Ok(credentials)
 }
 
-/// Answers the browser's one request to the callback and returns its code.
+/// Answers the browser at the callback and returns its code. Any page can call
+/// the callback, so only an answer with this sign-in's `state` ends the wait.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
     loop {
         let (mut socket, _) = listener.accept().await?;
@@ -117,23 +129,25 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
         }
         let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
         let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        let (status, body, result) = match (get("code"), get("state"), get("error")) {
-            (Some(code), Some(s), None) if s == state => (
+        let ours = get("state").as_deref() == Some(state);
+        let (status, body, result) = match (get("code"), get("error")) {
+            (Some(code), None) if ours => (
                 "200 OK",
                 "Signed in. You can close this tab and return to the terminal.",
-                Ok(code),
+                Some(Ok(code)),
             ),
-            (_, _, Some(error)) => (
+            (_, Some(error)) if ours => (
                 "400 Bad Request",
                 "Sign-in was not completed. Return to the terminal.",
-                Err(anyhow::anyhow!("sign-in failed: {error}")),
+                Some(Err(anyhow::anyhow!(
+                    "sign-in failed: {}",
+                    crate::printable(&error)
+                ))),
             ),
             _ => (
                 "400 Bad Request",
                 "This sign-in does not match the one the terminal started.",
-                Err(anyhow::anyhow!(
-                    "the sign-in answer did not match; try again"
-                )),
+                None,
             ),
         };
         let page = format!(
@@ -144,7 +158,9 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
             page.len()
         );
         let _ = socket.write_all(reply.as_bytes()).await;
-        return result;
+        if let Some(result) = result {
+            return result;
+        }
     }
 }
 
@@ -191,18 +207,67 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     Ok(credentials.access_token)
 }
 
-/// Signs out: revokes the refresh token at the environment that issued it,
-/// whatever `--env` says, and forgets the session here.
+/// Signs out: forgets the session here and revokes it. A session that could
+/// not be revoked is forgotten too, and the error says that it still runs.
 pub async fn logout(client: &reqwest::Client) -> Result<()> {
-    if let Some(credentials) = store::load_credentials()?
-        && let Some(refresh) = credentials.refresh_token
-        && let Ok(env) = env::by_name(&credentials.env)
-    {
-        let _ = client
-            .post(format!("{}/oauth2/revoke", env.auth))
-            .form(&[("token", refresh.as_str()), ("client_id", env.client_id)])
-            .send()
-            .await;
+    let credentials = store::load_credentials()?;
+    let revoked = match &credentials {
+        Some(credentials) => revoke(client, credentials).await,
+        None => Ok(()),
+    };
+    store::forget_credentials()?;
+    revoked.context(
+        "signed out on this computer, but ToolRelay could not end the session, \
+         which ends by itself within a day",
+    )
+}
+
+/// Revokes a session's refresh token at the environment that issued it,
+/// whatever `--env` says.
+async fn revoke(client: &reqwest::Client, credentials: &Credentials) -> Result<()> {
+    let Some(refresh) = &credentials.refresh_token else {
+        return Ok(());
+    };
+    let env = env::by_name(&credentials.env)?;
+    client
+        .post(format!("{}/oauth2/revoke", env.auth))
+        .form(&[("token", refresh.as_str()), ("client_id", env.client_id)])
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Any web page can call the callback while `login` waits.
+    #[tokio::test]
+    async fn only_an_answer_with_the_right_state_ends_the_wait() {
+        async fn call(at: std::net::SocketAddr, query: &str) {
+            let mut socket = tokio::net::TcpStream::connect(at).await.unwrap();
+            let request = format!("GET {CALLBACK_PATH}?{query} HTTP/1.1\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            socket.read_to_end(&mut Vec::new()).await.unwrap();
+        }
+        for (answer, expected) in [
+            ("code=c&state=ours", Ok("c")),
+            (
+                "error=%1b]0;x%07denied&state=ours",
+                Err("sign-in failed: ]0;xdenied"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let (got, ()) = tokio::join!(wait_for_code(&listener, "ours"), async {
+                call(at, "error=access_denied").await;
+                call(at, "code=stolen&state=theirs").await;
+                call(at, answer).await;
+            });
+            let got = got.map_err(|e| e.to_string());
+            assert_eq!(got.as_deref().map_err(String::as_str), expected);
+        }
     }
-    store::forget_credentials()
 }

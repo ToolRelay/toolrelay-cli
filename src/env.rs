@@ -23,13 +23,18 @@ impl Environment {
         format!("openid email profile {}/native/access", self.origin)
     }
 
-    /// The command that signs in to this environment, for messages.
-    pub fn login(&self) -> String {
+    /// How to type `toolrelay <command>` for this environment, for messages.
+    pub fn command(&self, command: &str) -> String {
         if self.name == DEFAULT {
-            "toolrelay login".to_owned()
+            format!("toolrelay {command}")
         } else {
-            format!("toolrelay login --env {}", self.name)
+            format!("toolrelay {command} --env {}", self.name)
         }
+    }
+
+    /// The command that signs in to this environment.
+    pub fn login(&self) -> String {
+        self.command("login")
     }
 }
 
