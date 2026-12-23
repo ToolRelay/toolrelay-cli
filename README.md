@@ -28,7 +28,10 @@ toolrelay drive unmount ~/tr                 # after closing the terminal of a m
 toolrelay logout
 ```
 
-`--env` picks the ToolRelay environment; today that is `preview`.
+Commands use ToolRelay production (`toolrelay.ai`). Add `--env preview` to a
+command to use the preview (`preview.toolrelay.ai`) instead; you are signed in
+to one of them at a time. Production does not accept command-line sign-in yet:
+until it does, its commands say so and only `--env preview` works.
 
 ## How it works
 
@@ -39,8 +42,8 @@ toolrelay logout
   on macOS). It lasts a day; then run `toolrelay login` again.
 - **Devices:** the first mount of a workspace enrolls this computer as one of
   your devices there, named after its host name (`--name` picks another). It
-  makes an Ed25519 key, kept in `devices/<workspace>.json` in the command
-  line's directory and readable only by you, and grants the device the
+  makes an Ed25519 key, kept in `devices/<environment>/<workspace>.json` in the
+  command line's directory and readable only by you, and grants the device the
   workspace's knowledge (read, or read and write, as your access allows). A
   device and its grant last a day; each mount renews them, a lapsed device
   too. ToolRelay removes a device a week after it lapsed; the next mount then

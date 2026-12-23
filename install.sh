@@ -62,3 +62,4 @@ if [ "$(uname -s)" = "Linux" ] && ! command -v fusermount3 > /dev/null && ! comm
   echo "Mounting needs FUSE: install the fuse3 package (for example: sudo apt install fuse3)."
 fi
 echo "Next: toolrelay login, then toolrelay drive mount <workspace> <empty folder>"
+echo "For the ToolRelay preview, add --env preview to each command."

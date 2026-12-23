@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
-use crate::env::{CALLBACK_PATH, CALLBACK_PORT, Environment};
+use crate::env::{self, CALLBACK_PATH, CALLBACK_PORT, Environment};
 use crate::store::{self, Credentials};
 
 /// The longest the command line waits for the browser to come back.
@@ -152,21 +152,22 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
 /// less than a minute left.
 pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result<String> {
     let Some(mut credentials) = store::load_credentials()? else {
-        bail!("not signed in; run `toolrelay login`");
+        bail!("not signed in; run `{}`", env.login());
     };
     if credentials.env != env.name {
         bail!(
-            "signed in to {}, not {}; run `toolrelay login --env {}`",
+            "signed in to {}, not {}; run `{}`, or add `--env {}`",
             credentials.env,
             env.name,
-            env.name
+            env.login(),
+            credentials.env
         );
     }
     if credentials.expires_at > store::now() + 60 {
         return Ok(credentials.access_token);
     }
     let Some(refresh) = credentials.refresh_token.clone() else {
-        bail!("your sign-in has expired; run `toolrelay login`");
+        bail!("your sign-in has expired; run `{}`", env.login());
     };
     let reply = client
         .post(format!("{}/oauth2/token", env.auth))
@@ -178,7 +179,7 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
         .send()
         .await?;
     if !reply.status().is_success() {
-        bail!("your sign-in has expired; run `toolrelay login`");
+        bail!("your sign-in has expired; run `{}`", env.login());
     }
     let reply: TokenReply = reply.json().await?;
     credentials.access_token = reply.access_token;
@@ -190,10 +191,12 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     Ok(credentials.access_token)
 }
 
-/// Signs out: revokes the refresh token and forgets the session here.
-pub async fn logout(env: &Environment, client: &reqwest::Client) -> Result<()> {
+/// Signs out: revokes the refresh token at the environment that issued it,
+/// whatever `--env` says, and forgets the session here.
+pub async fn logout(client: &reqwest::Client) -> Result<()> {
     if let Some(credentials) = store::load_credentials()?
         && let Some(refresh) = credentials.refresh_token
+        && let Ok(env) = env::by_name(&credentials.env)
     {
         let _ = client
             .post(format!("{}/oauth2/revoke", env.auth))

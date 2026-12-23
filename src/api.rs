@@ -74,7 +74,7 @@ pub fn denied(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Denied>().is_some()
 }
 
-pub async fn problem(reply: reqwest::Response) -> anyhow::Error {
+pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Error {
     let status = reply.status();
     let body = reply.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&body)
@@ -82,7 +82,7 @@ pub async fn problem(reply: reqwest::Response) -> anyhow::Error {
         .and_then(|v| v["code"].as_str().map(str::to_owned))
         .unwrap_or_default();
     match status.as_u16() {
-        401 => anyhow::anyhow!("your sign-in is not accepted; run `toolrelay login`"),
+        401 => anyhow::anyhow!("your sign-in is not accepted; run `{}`", env.login()),
         403 => Denied(code).into(),
         404 => anyhow::anyhow!("not found ({code})"),
         _ => anyhow::anyhow!("ToolRelay answered {status} {code}"),
@@ -101,7 +101,7 @@ pub async fn workspaces(
         .send()
         .await?;
     if !reply.status().is_success() {
-        return Err(problem(reply).await);
+        return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
     let items = value.get("items").cloned().unwrap_or(value);
@@ -137,7 +137,7 @@ pub async fn devices(
         .send()
         .await?;
     if !reply.status().is_success() {
-        return Err(problem(reply).await);
+        return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
     serde_json::from_value(value["items"].clone()).context("the device list")
@@ -176,7 +176,7 @@ pub async fn capability(
         return Ok(None);
     }
     if !reply.status().is_success() {
-        return Err(problem(reply).await);
+        return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
     let record = &value["value"]["value"];
@@ -214,7 +214,7 @@ pub async fn change_capability(
         .send()
         .await?;
     if !reply.status().is_success() {
-        return Err(problem(reply).await);
+        return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
     value["value"]["version"]

@@ -21,8 +21,8 @@ use uuid::Uuid;
     about = "Sign in to ToolRelay and mount workspace drives on this computer."
 )]
 struct Cli {
-    /// The ToolRelay environment.
-    #[arg(long, global = true, default_value = "preview")]
+    /// The ToolRelay environment: production or preview.
+    #[arg(long, global = true, default_value = env::DEFAULT)]
     env: String,
     #[command(subcommand)]
     command: Command,
@@ -32,7 +32,7 @@ struct Cli {
 enum Command {
     /// Sign in with your browser.
     Login,
-    /// Sign out on this computer.
+    /// Sign out on this computer, of the environment you signed in to.
     Logout,
     /// List the workspaces you can mount.
     Workspaces,
@@ -94,26 +94,29 @@ async fn workspace_id(
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let env = env::by_name(&cli.env)?;
+    let env = || env::by_name(&cli.env);
     let client = client()?;
     match cli.command {
         Command::Login => {
+            let env = env()?;
             auth::login(&env, &client).await?;
             device::revoke_all(&env, &client).await?;
-            device::forget_all()?;
+            device::forget_all(&env)?;
             eprintln!("Signed in to {}.", env.name);
         }
         Command::Logout => {
-            auth::logout(&env, &client).await?;
+            auth::logout(&client).await?;
             eprintln!("Signed out on this computer.");
         }
         Command::Workspaces => {
+            let env = env()?;
             let token = auth::access_token(&env, &client).await?;
             for w in api::workspaces(&env, &client, &token).await? {
                 println!("{}  {}", w.id, w.label());
             }
         }
         Command::Devices => {
+            let env = env()?;
             let token = auth::access_token(&env, &client).await?;
             for d in api::devices(&env, &client, &token).await? {
                 let workspace = d.workspace.name.unwrap_or(d.workspace.id.to_string());
@@ -130,6 +133,7 @@ async fn main() -> Result<()> {
             read_only,
             name,
         }) => {
+            let env = env()?;
             let id = workspace_id(&env, &client, &workspace).await?;
             let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
             mount::mount(&env, &client, id, &dir, read_only, &name).await?;

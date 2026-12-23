@@ -91,16 +91,16 @@ fn step(found: Option<&api::Lease>, now: u64) -> Step {
     }
 }
 
-/// `devices/` in the command line's directory.
-fn dir() -> Result<PathBuf> {
-    Ok(store::home()?.join("devices"))
+/// `devices/<environment>/` in the command line's directory.
+fn dir(env: &Environment) -> Result<PathBuf> {
+    Ok(store::home()?.join("devices").join(env.name))
 }
 
-/// Revokes every device of this computer that the signed-in person can
+/// Revokes every device of this computer in `env` that the signed-in person can
 /// revoke, as signing in again does. A device another person enrolled, or
 /// one the workspace removed, is left as it is.
 pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<()> {
-    let entries = match std::fs::read_dir(dir()?) {
+    let entries = match std::fs::read_dir(dir(env)?) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
@@ -144,10 +144,10 @@ pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<(
     Ok(())
 }
 
-/// Forgets every device of this computer: the next mount of each workspace
+/// Forgets every device of this computer in `env`: the next mount of each workspace
 /// enrolls a new one.
-pub fn forget_all() -> Result<()> {
-    match std::fs::remove_dir_all(dir()?) {
+pub fn forget_all(env: &Environment) -> Result<()> {
+    match std::fs::remove_dir_all(dir(env)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -231,7 +231,7 @@ impl Device {
         workspace: Uuid,
         name: &str,
     ) -> Result<Device> {
-        let path = dir()?.join(format!("{workspace}.json"));
+        let path = dir(env)?.join(format!("{workspace}.json"));
         let access = auth::access_token(env, client).await?;
         if let Some((key, record)) = load(&path)? {
             let mut device = Device {
@@ -310,7 +310,8 @@ impl Device {
             Step::Make | Step::Keep => {}
             Step::Ended => bail!(
                 "this computer's device was revoked in this workspace; \
-                 run `toolrelay login` to enroll it again"
+                 run `{}` to enroll it again",
+                env.login()
             ),
             Step::Renew => {
                 let expires_unix = store::now() + LEASE - CLOCK_SLACK;
@@ -542,7 +543,7 @@ impl Device {
             bail!("{} does not offer drive mounts yet", env.name);
         }
         if !reply.status().is_success() {
-            return Err(api::problem(reply).await);
+            return Err(api::problem(env, reply).await);
         }
         Ok(reply.json().await?)
     }
