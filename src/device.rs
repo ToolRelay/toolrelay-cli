@@ -241,15 +241,15 @@ fn jws(key: &SigningKey, header: &serde_json::Value, claims: &serde_json::Value)
 impl Device {
     /// The device of `workspace` on this computer, renewed when less than
     /// half its lease is left, or enrolled (as `name`) when the workspace has
-    /// none of this computer's.
+    /// none of this computer's. `access` is the person's sign-in.
     pub async fn open(
         env: &Environment,
         client: &reqwest::Client,
+        access: &str,
         workspace: Uuid,
         name: &str,
     ) -> Result<Device> {
         let path = dir(&store::home()?, env).join(format!("{workspace}.json"));
-        let access = auth::access_token(env, client).await?;
         if let Some((key, record)) = load(&path)? {
             let mut device = Device {
                 workspace,
@@ -257,7 +257,7 @@ impl Device {
                 key,
                 record,
             };
-            if device.renew(env, client, &access).await? {
+            if device.renew(env, client, access).await? {
                 return Ok(device);
             }
         }
@@ -267,7 +267,7 @@ impl Device {
         let version = api::change_capability(
             env,
             client,
-            &access,
+            access,
             workspace,
             identity,
             0,
@@ -538,11 +538,11 @@ impl Device {
         &mut self,
         env: &Environment,
         client: &reqwest::Client,
+        access: &str,
         write: bool,
     ) -> Result<MountToken> {
-        let access = auth::access_token(env, client).await?;
-        let grant = self.grant(env, client, &access, write).await?;
-        let token = self.capability_token(env, client, &access, grant).await?;
+        let grant = self.grant(env, client, access, write).await?;
+        let token = self.capability_token(env, client, access, grant).await?;
         let uri = api::api(
             env,
             &format!("workspaces/{}/drive/mount-token", self.workspace),
