@@ -139,15 +139,31 @@ fn client() -> Result<reqwest::Client> {
 }
 
 /// `text` from outside this program, without what could steer the terminal or
-/// disguise a name: control, bidirectional and zero-width characters.
+/// disguise a name: control, bidirectional and invisible characters. One joiner
+/// stays after a character that is not ASCII: Persian and emoji need it.
 fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
-        .collect()
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let kept = match c {
+            '\u{200c}' | '\u{200d}' => shown.ends_with(|before: char| {
+                !before.is_ascii() && !matches!(before, '\u{200c}' | '\u{200d}')
+            }),
+            '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' => false,
+            c => !c.is_control(),
+        };
+        if kept {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// The workspace `given` by ID or name, and what to call it to the person.
@@ -162,7 +178,7 @@ async fn workspace(
     let token = auth::access_token(env, client).await?;
     let all = api::workspaces(env, client, &token).await?;
     let found = named(env, &all, given)?;
-    Ok((found.id, format!("{:?}", printable(found.label()))))
+    Ok((found.id, format!("\"{}\"", printable(found.label()))))
 }
 
 /// The one workspace of `all` with the name `given`.
@@ -329,6 +345,28 @@ async fn run() -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printable_keeps_what_names_need_and_drops_what_hides_or_steers() {
+        for (text, shown) in [
+            (
+                "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+                "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            ),
+            (
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            ),
+            ("Ap\u{200d}p", "App"),
+            (
+                "Caf\u{e9}\u{200c}\u{200d}\u{200c}\u{200d}",
+                "Caf\u{e9}\u{200c}",
+            ),
+            ("a\u{e0049}\u{61c}b\u{1b}[2J", "ab[2J"),
+        ] {
+            assert_eq!(printable(text), shown);
+        }
+    }
 
     /// The server refuses a workspace list that names no owner, and pages.
     #[tokio::test]
