@@ -318,7 +318,7 @@ mod tests {
             let target = head.split(' ').nth(1).unwrap();
             let name = target.rsplit('/').next().unwrap();
             let json: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-            let mut note = |what: &str| calls.lock().unwrap().push(what.into());
+            let note = |what: &str| calls.lock().unwrap().push(what.into());
             match name {
                 "capabilities" => {
                     let change = &json["change"];
