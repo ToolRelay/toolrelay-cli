@@ -35,6 +35,8 @@ struct Export {
     id: Uuid,
     scope: String,
     workspace_id: Option<Uuid>,
+    /// Set for an export of one folder, which the Console starts.
+    folder: Option<serde::de::IgnoredAny>,
     credential_files: bool,
     state: String,
     error: Option<String>,
@@ -66,6 +68,7 @@ impl Export {
     fn answers(&self, wanted: &Wanted) -> bool {
         self.scope == wanted.scope
             && self.workspace_id == wanted.workspace
+            && self.folder.is_none()
             && self.credential_files == wanted.credential_files
             && (self.state == "running"
                 || self.state == "ready" && self.files.iter().any(|f| f.number == 1))
