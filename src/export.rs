@@ -85,7 +85,14 @@ pub async fn run(
     dir: &Path,
     again: bool,
 ) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    // Only the person reads it: an export may hold credential files.
+    let mut folder = std::fs::DirBuilder::new();
+    folder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder
+        .create(dir)
+        .with_context(|| format!("make {}", dir.display()))?;
     let found = match again {
         true => None,
         false => list(env, client)
@@ -128,7 +135,8 @@ pub async fn run(
             }
         }
         for disk in &export.computers {
-            let name = format!("computer-{}.img.zst", disk.id);
+            // A disk has no checksum: its name keeps the parts of two exports apart.
+            let name = format!("toolrelay-{short}-computer-{}.img.zst", disk.id);
             if let ("ready", Some(bytes)) = (disk.state.as_str(), disk.bytes)
                 && done.insert(name.clone())
             {
@@ -258,6 +266,8 @@ async fn take(part: &Path, have: u64, link: &str) -> Result<()> {
     );
     let mut options = tokio::fs::OpenOptions::new();
     options.create(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
     // Without a range the whole file comes again.
     let mut file = match more {
         true => options.append(true).open(part).await?,
@@ -340,6 +350,12 @@ mod tests {
             .unwrap();
         assert_eq!(server.await.unwrap(), [0, 40_000]);
         assert!(std::fs::read(&to).unwrap() == content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = to.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // Whole already: no link is asked for. Changed: it is not the export.
         let never = || async { bail!("asked for a link") };
