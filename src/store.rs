@@ -56,7 +56,10 @@ pub fn load_credentials() -> Result<Option<Credentials>> {
     let path = home()?.join("credentials.json");
     match std::fs::read(&path) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
-            format!("{} is damaged; sign in again to replace it", path.display())
+            format!(
+                "{} is damaged; run `toolrelay login --env <environment>` to replace it",
+                path.display()
+            )
         })?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),

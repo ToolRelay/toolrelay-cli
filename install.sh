@@ -63,5 +63,6 @@ esac
 if [ "$(uname -s)" = "Linux" ] && ! command -v fusermount3 > /dev/null && ! command -v fusermount > /dev/null; then
   echo "Mounting needs FUSE: install the fuse3 package (for example: sudo apt install fuse3)."
 fi
-echo "Next: toolrelay login, then toolrelay drive mount <workspace> <empty folder>"
-echo "Production does not accept command-line sign-in yet: add --env preview to each command."
+echo "Production does not accept command-line sign-in yet, so use the preview."
+echo "Next: toolrelay login --env preview"
+echo "Then: toolrelay drive mount <workspace> <empty folder> --env preview"

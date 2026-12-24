@@ -208,7 +208,7 @@ pub fn person(access: &str) -> Result<Uuid> {
         .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
         .and_then(|claims| serde_json::from_slice::<Claims>(&claims).ok())
         .map(|claims| claims.sub)
-        .context("your saved sign-in does not say whose it is; sign in again")
+        .context("your saved sign-in does not say whose it is; run `toolrelay login --env <environment>`")
 }
 
 /// A current access token for `env`: the saved one, refreshed when it has
@@ -273,10 +273,10 @@ async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Re
 /// Signs out: forgets the session here and revokes it. A session that could
 /// not be revoked is forgotten too, and the error says that it still runs.
 pub async fn logout(client: &reqwest::Client) -> Result<()> {
-    let credentials = store::load_credentials()?;
-    let revoked = match &credentials {
-        Some(credentials) => revoke(client, credentials).await,
-        None => Ok(()),
+    let revoked = match store::load_credentials() {
+        Ok(Some(credentials)) => revoke(client, &credentials).await,
+        Ok(None) => Ok(()),
+        Err(_) => Err(anyhow::anyhow!("the saved sign-in could not be read")),
     };
     store::forget_credentials()?;
     revoked.context(

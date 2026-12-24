@@ -24,7 +24,7 @@ const RENEW_BEFORE: u64 = 240;
 /// After a failed renewal, try again after this long.
 const RETRY: Duration = Duration::from_secs(20);
 
-const NOT_MOUNTED: &str = "nothing was mounted";
+pub const NOT_MOUNTED: &str = "nothing was mounted";
 const UNSENT: &str = "Changes that were not sent yet are kept on this computer; \
                       mount the workspace again to send them.";
 
@@ -434,7 +434,7 @@ pub async fn mount(
         .arg(&dir)
         .kill_on_drop(false)
         .spawn()
-        .context("starting palimp-drived; reinstall the command line if it is missing")?;
+        .context("nothing was mounted: could not start palimp-drived; if it is missing, install the command line again")?;
     let mut failed = false;
     let mut lapses_at = token.expires_at;
     let mut expires_at = expiry(&token);
@@ -444,7 +444,11 @@ pub async fn mount(
             status = child.wait() => {
                 let status = status?;
                 if status.success() { return Ok(()); }
-                bail!("the drive is no longer mounted: palimp-drived ended ({status}). {UNSENT}");
+                bail!(
+                    "palimp-drived ended ({status}), so the drive does not work. If {0} still \
+                     looks mounted, run `toolrelay drive unmount {0}`. {UNSENT}",
+                    dir.display()
+                );
             }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("Unmounting; unsent changes are sent first.");
@@ -453,12 +457,13 @@ pub async fn mount(
             () = tokio::time::sleep(wait) => {
                 match renewal.next().await {
                     Ok(next) => {
-                        lapses_at = next.expires_at;
                         expires_at = expiry(&next);
                         if failed {
-                            eprintln!("Renewed the drive token; the drive works again.");
+                            let works = if store::now() < lapses_at { "" } else { " The drive works again." };
+                            eprintln!("Renewed the drive token.{works}");
                             failed = false;
                         }
+                        lapses_at = next.expires_at;
                     }
                     Err(e) if e.is::<OtherPerson>() => {
                         eprintln!(
@@ -466,7 +471,7 @@ pub async fn mount(
                              drive; unsent changes are sent first, as yours."
                         );
                         end(&mut child, &state, &mount_name).await?;
-                        bail!("the drive was unmounted: {e}; sign in again to mount it");
+                        bail!("the drive was unmounted: {e}; run `{}` to mount it again as yourself", env.login());
                     }
                     Err(e) => {
                         failed = true;
@@ -488,11 +493,11 @@ fn lapse(lapses_at: u64, now: u64) -> String {
     let left = lapses_at.saturating_sub(now);
     if left > 0 {
         format!(
-            "Trying again. If that keeps failing, programs cannot read or write the drive \
+            "The mount keeps trying by itself. If that keeps failing, programs cannot read or write the drive \
              after {left} seconds, until it works again."
         )
     } else {
-        "Trying again. Until that works, programs cannot read or write the drive; \
+        "The mount keeps trying by itself. Until that works, programs cannot read or write the drive; \
          changes already made are kept and sent then."
             .to_owned()
     }

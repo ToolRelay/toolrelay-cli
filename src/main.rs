@@ -196,7 +196,9 @@ async fn main() -> Result<()> {
             name,
         }) => {
             let env = env()?;
-            let (id, label) = self::workspace(&env, &client, &workspace).await?;
+            let (id, label) = self::workspace(&env, &client, &workspace)
+                .await
+                .context(mount::NOT_MOUNTED)?;
             let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
             mount::mount(&env, &client, id, &label, &dir, read_only, &name).await?;
         }

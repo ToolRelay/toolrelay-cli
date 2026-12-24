@@ -186,7 +186,7 @@ fn public_key(key: &SigningKey) -> String {
 
 fn unreadable(path: &Path) -> String {
     format!(
-        "{} is damaged; sign in again to replace this computer's device",
+        "{} is damaged; run `toolrelay login --env <environment>` to replace this computer's device",
         path.display()
     )
 }
