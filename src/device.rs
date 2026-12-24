@@ -44,7 +44,7 @@ const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 /// A grant of the device: its key and when it lapses (Unix seconds).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Grant {
     key: Uuid,
     expires_unix: u64,
@@ -632,14 +632,18 @@ impl Device {
             (self.record.read.clone(), "read")
         };
         let scope = json!({"resource": "knowledge", "mode": mode});
-        let grant = self.grant(env, client, access, held, scope).await?;
+        let grant = self.grant(env, client, access, held.clone(), scope).await?;
         let key = grant.key;
-        if write {
-            self.record.write = Some(grant);
-        } else {
-            self.record.read = Some(grant);
+        // Only a change is written: a new sign-in may have forgotten this
+        // device since, and its file must not come back.
+        if held.as_ref() != Some(&grant) {
+            if write {
+                self.record.write = Some(grant);
+            } else {
+                self.record.read = Some(grant);
+            }
+            save(&self.path, &self.record)?;
         }
-        save(&self.path, &self.record)?;
         let token = self.capability_token(env, client, access, key).await?;
         let token = token.access_token;
         let uri = api::api(
