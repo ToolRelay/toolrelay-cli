@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -89,23 +90,66 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
     }
 }
 
-/// The workspaces the person can open.
+#[derive(Deserialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_cursor: Option<String>,
+}
+
+/// Every item of the paged list at `path`, narrowed by `query`.
+async fn pages<T: DeserializeOwned>(
+    env: &Environment,
+    client: &reqwest::Client,
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Vec<T>> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let reply = client
+            .get(api(env, path))
+            .query(query)
+            .query(&cursor.map(|c| [("cursor", c)]))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        if !reply.status().is_success() {
+            return Err(problem(env, reply).await);
+        }
+        let page: Page<T> = reply
+            .json()
+            .await
+            .with_context(|| format!("the list of {path}"))?;
+        items.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(items);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Organization {
+    id: Uuid,
+}
+
+/// The person's own workspaces and those of each of their organizations: the
+/// API lists one owner at a time (`listOwnerWorkspaces`).
 pub async fn workspaces(
     env: &Environment,
     client: &reqwest::Client,
     token: &str,
 ) -> Result<Vec<Workspace>> {
-    let reply = client
-        .get(api(env, "workspaces"))
-        .bearer_auth(token)
-        .send()
-        .await?;
-    if !reply.status().is_success() {
-        return Err(problem(env, reply).await);
+    let personal = [("kind", "personal")];
+    let mut all = pages(env, client, token, "workspaces", &personal).await?;
+    let organizations: Vec<Organization> = pages(env, client, token, "organizations", &[]).await?;
+    for organization in organizations {
+        let id = organization.id.to_string();
+        let owned = [("kind", "organization"), ("owner_id", &id)];
+        all.extend(pages(env, client, token, "workspaces", &owned).await?);
     }
-    let value: serde_json::Value = reply.json().await?;
-    let items = value.get("items").cloned().unwrap_or(value);
-    serde_json::from_value(items).context("the workspace list")
+    Ok(all)
 }
 
 /// One of the person's devices (`listMyDevices`).

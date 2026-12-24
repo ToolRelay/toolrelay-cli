@@ -5,6 +5,9 @@ mod api;
 mod auth;
 mod device;
 mod env;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod fake;
 mod mount;
 mod store;
 
@@ -91,7 +94,11 @@ async fn workspace_id(
         return Ok(id);
     }
     let token = auth::access_token(env, client).await?;
-    let all = api::workspaces(env, client, &token).await?;
+    named(env, &api::workspaces(env, client, &token).await?, given)
+}
+
+/// The one workspace of `all` with the name `given`.
+fn named(env: &env::Environment, all: &[api::Workspace], given: &str) -> Result<Uuid> {
     let found: Vec<_> = all
         .iter()
         .filter(|w| w.label().eq_ignore_ascii_case(given))
@@ -102,8 +109,16 @@ async fn workspace_id(
             "no workspace named {given:?}; `{}` lists them",
             env.command("workspaces")
         ),
-        _ => bail!("several workspaces are named {given:?}; use its ID"),
+        several => {
+            let list: String = several.iter().map(|w| format!("\n{}", line(w))).collect();
+            bail!("several workspaces are named {given:?}; use the ID of one:{list}")
+        }
     }
+}
+
+/// A workspace as `toolrelay workspaces` lists it.
+fn line(workspace: &api::Workspace) -> String {
+    format!("{}  {}", workspace.id, printable(workspace.label()))
 }
 
 #[tokio::main]
@@ -127,7 +142,7 @@ async fn main() -> Result<()> {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
             for w in api::workspaces(&env, &client, &token).await? {
-                println!("{}  {}", w.id, printable(w.label()));
+                println!("{}", line(&w));
             }
         }
         Command::Devices => {
@@ -159,4 +174,61 @@ async fn main() -> Result<()> {
         Command::Drive(Drive::Unmount { dir }) => mount::unmount(&dir)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// The server refuses a workspace list that names no owner, and pages.
+    #[tokio::test]
+    async fn workspaces_of_every_owner_are_listed_and_a_shared_name_is_refused() {
+        let [org1, org2, a, b, c, d] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
+        let env = fake::serve(move |head, _| {
+            let page = |items: &[(Uuid, &str)], next: Option<&str>| {
+                let items: Vec<_> = items
+                    .iter()
+                    .map(|(id, name)| serde_json::json!({"id": id, "name": name}))
+                    .collect();
+                let page = serde_json::json!({"items": items, "next_cursor": next});
+                (200, page.to_string())
+            };
+            let target = head.split(' ').nth(1).unwrap();
+            let url = url::Url::parse(&format!("http://fake{target}")).unwrap();
+            let query: Vec<_> = url.query_pairs().collect();
+            let query: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
+            let (org1, org2) = (org1.to_string(), org2.to_string());
+            match (url.path(), query.as_slice()) {
+                ("/api/v1/workspaces", [("kind", "personal")]) => page(&[(a, "Mine")], Some("+/=")),
+                ("/api/v1/workspaces", [("kind", "personal"), ("cursor", "+/=")]) => {
+                    page(&[(b, "Notes")], None)
+                }
+                ("/api/v1/organizations", []) => page(&[(org1.parse().unwrap(), "One")], Some("o")),
+                ("/api/v1/organizations", [("cursor", "o")]) => {
+                    page(&[(org2.parse().unwrap(), "Two")], None)
+                }
+                ("/api/v1/workspaces", [("kind", "organization"), ("owner_id", id)]) => {
+                    if *id == org1 {
+                        page(&[(c, "notes")], None)
+                    } else {
+                        assert_eq!(*id, org2);
+                        page(&[(d, "Team")], None)
+                    }
+                }
+                _ => (422, r#"{"code":"invalid_request"}"#.into()),
+            }
+        })
+        .await;
+        let all = api::workspaces(&env, &client().unwrap(), "t")
+            .await
+            .unwrap();
+        assert_eq!(all.iter().map(|w| w.id).collect::<Vec<_>>(), [a, b, c, d]);
+        assert_eq!(named(&env, &all, "team").unwrap(), d);
+        let several = named(&env, &all, "Notes").unwrap_err().to_string();
+        assert!(
+            several.contains(&format!("\n{b}  Notes\n{c}  notes")),
+            "{several}"
+        );
+    }
 }
