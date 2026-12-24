@@ -155,7 +155,10 @@ pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<(
             }
         };
         if let Err(e) = revoked.await {
-            eprintln!("Could not revoke this computer's device in workspace {workspace}: {e:#}");
+            eprintln!(
+                "Could not revoke this computer's earlier device in workspace {workspace}: {e:#}. \
+                 It lapses within a day; to end it now, revoke it on the Console's Devices page."
+            );
         }
     }
     Ok(())
@@ -181,19 +184,25 @@ fn public_key(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
 }
 
+fn unreadable(path: &Path) -> String {
+    format!(
+        "{} is damaged; sign in again to replace this computer's device",
+        path.display()
+    )
+}
+
 fn load(path: &Path) -> Result<Option<(SigningKey, Record)>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
     };
-    let record: Record =
-        serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    let record: Record = serde_json::from_slice(&bytes).with_context(|| unreadable(path))?;
     let seed: [u8; 32] = URL_SAFE_NO_PAD
         .decode(&record.key)
         .ok()
         .and_then(|b| b.try_into().ok())
-        .with_context(|| format!("the device key in {}", path.display()))?;
+        .with_context(|| unreadable(path))?;
     Ok(Some((SigningKey::from_bytes(&seed), record)))
 }
 
@@ -279,7 +288,7 @@ impl Device {
             }),
         )
         .await
-        .context("enrolling this computer as a device of the workspace")?;
+        .context("could not enroll this computer as a device of the workspace")?;
         let record = Record {
             key: URL_SAFE_NO_PAD.encode(key.to_bytes()),
             identity,
@@ -342,7 +351,7 @@ impl Device {
                     json!({"action": "renew_identity", "expires_unix": expires_unix}),
                 )
                 .await
-                .context("renewing this computer's device")?;
+                .context("could not renew this computer's device")?;
                 self.record.expires_unix = expires_unix;
             }
         }
@@ -364,7 +373,9 @@ impl Device {
         if self.record.expires_unix < store::now() + RENEW_BELOW
             && !self.renew(env, client, access).await?
         {
-            bail!("this computer's device is gone from the workspace");
+            bail!(
+                "the workspace no longer has this computer's device; the next try enrolls it again"
+            );
         }
         let held = if write {
             self.record.write.clone()
@@ -477,7 +488,7 @@ impl Device {
         token: Option<&str>,
         make: impl Fn(String) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        let reply = make(self.proof("POST", uri, token, None)).send().await?;
+        let reply = api::send(make(self.proof("POST", uri, token, None))).await?;
         let nonce = reply
             .headers()
             .get("dpop-nonce")
@@ -485,9 +496,7 @@ impl Device {
             .map(str::to_owned);
         match nonce {
             Some(nonce) if reply.status().is_client_error() => {
-                Ok(make(self.proof("POST", uri, token, Some(&nonce)))
-                    .send()
-                    .await?)
+                api::send(make(self.proof("POST", uri, token, Some(&nonce)))).await
             }
             _ => Ok(reply),
         }
@@ -522,14 +531,22 @@ impl Device {
         if !status.is_success() {
             let error = value["error"].as_str().unwrap_or_default();
             if error == "invalid_grant" {
-                return Err(api::Denied("device_revoked".into()).into());
+                return Err(api::Denied(format!(
+                    "ToolRelay no longer accepts this computer's device or its access to the \
+                     workspace; if that stays so, run `{}`, which enrolls it again",
+                    env.login()
+                ))
+                .into());
             }
-            bail!("ToolRelay refused this computer's device a token ({status} {error})");
+            bail!(
+                "ToolRelay gave this computer's device no token ({}); try again in a minute",
+                api::status_line(status, error)
+            );
         }
         value["access_token"]
             .as_str()
             .map(str::to_owned)
-            .context("the device's capability token")
+            .context("could not read the token of this computer's device")
     }
 
     /// A drive token for this computer (`createDriveMountToken`), read and
@@ -557,7 +574,7 @@ impl Device {
             })
             .await?;
         if reply.status() == reqwest::StatusCode::NOT_FOUND {
-            bail!("{} does not offer drive mounts yet", env.name);
+            bail!("ToolRelay {} does not offer drive mounts yet", env.name);
         }
         if !reply.status().is_success() {
             return Err(api::problem(env, reply).await);

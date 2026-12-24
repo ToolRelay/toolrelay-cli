@@ -13,7 +13,7 @@ mod store;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
@@ -85,26 +85,33 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-async fn workspace_id(
+/// The workspace `given` by ID or name, and what to call it to the person.
+async fn workspace(
     env: &env::Environment,
     client: &reqwest::Client,
     given: &str,
-) -> Result<Uuid> {
+) -> Result<(Uuid, String)> {
     if let Ok(id) = given.parse() {
-        return Ok(id);
+        return Ok((id, format!("workspace {id}")));
     }
     let token = auth::access_token(env, client).await?;
-    named(env, &api::workspaces(env, client, &token).await?, given)
+    let all = api::workspaces(env, client, &token).await?;
+    let found = named(env, &all, given)?;
+    Ok((found.id, format!("{:?}", printable(found.label()))))
 }
 
 /// The one workspace of `all` with the name `given`.
-fn named(env: &env::Environment, all: &[api::Workspace], given: &str) -> Result<Uuid> {
+fn named<'a>(
+    env: &env::Environment,
+    all: &'a [api::Workspace],
+    given: &str,
+) -> Result<&'a api::Workspace> {
     let found: Vec<_> = all
         .iter()
         .filter(|w| w.label().eq_ignore_ascii_case(given))
         .collect();
     match found.as_slice() {
-        [one] => Ok(one.id),
+        [one] => Ok(one),
         [] => bail!(
             "no workspace named {given:?}; `{}` lists them",
             env.command("workspaces")
@@ -130,9 +137,17 @@ async fn main() -> Result<()> {
         Command::Login => {
             let env = env()?;
             auth::login(&env, &client).await?;
-            device::revoke_all(&env, &client).await?;
-            device::forget_all(&env)?;
             eprintln!("Signed in to {}.", env.name);
+            let ended = device::revoke_all(&env, &client).await;
+            ended
+                .and_then(|()| device::forget_all(&env))
+                .with_context(|| {
+                    format!(
+                        "you are signed in, but this computer's earlier devices were not all \
+                     replaced; run `{}` again before you mount",
+                        env.login()
+                    )
+                })?;
         }
         Command::Logout => {
             auth::logout(&client).await?;
@@ -141,14 +156,28 @@ async fn main() -> Result<()> {
         Command::Workspaces => {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
-            for w in api::workspaces(&env, &client, &token).await? {
+            let all = api::workspaces(&env, &client, &token).await?;
+            if all.is_empty() {
+                eprintln!(
+                    "You have no workspaces yet. Create one at {}, then run this again.",
+                    env.origin
+                );
+            }
+            for w in all {
                 println!("{}", line(&w));
             }
         }
         Command::Devices => {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
-            for d in api::devices(&env, &client, &token).await? {
+            let all = api::devices(&env, &client, &token).await?;
+            if all.is_empty() {
+                eprintln!(
+                    "You have no devices yet. `{}` makes this computer one.",
+                    env.command("drive mount <workspace> <empty folder>")
+                );
+            }
+            for d in all {
                 let workspace = d.workspace.name.unwrap_or(d.workspace.id.to_string());
                 let workspace = printable(&workspace);
                 let used = printable(d.last_used_at.as_deref().unwrap_or("never"));
@@ -167,9 +196,9 @@ async fn main() -> Result<()> {
             name,
         }) => {
             let env = env()?;
-            let id = workspace_id(&env, &client, &workspace).await?;
+            let (id, label) = self::workspace(&env, &client, &workspace).await?;
             let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
-            mount::mount(&env, &client, id, &dir, read_only, &name).await?;
+            mount::mount(&env, &client, id, &label, &dir, read_only, &name).await?;
         }
         Command::Drive(Drive::Unmount { dir }) => mount::unmount(&dir)?,
     }
@@ -224,7 +253,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.iter().map(|w| w.id).collect::<Vec<_>>(), [a, b, c, d]);
-        assert_eq!(named(&env, &all, "team").unwrap(), d);
+        assert_eq!(named(&env, &all, "team").unwrap().id, d);
         let several = named(&env, &all, "Notes").unwrap_err().to_string();
         assert!(
             several.contains(&format!("\n{b}  Notes\n{c}  notes")),
