@@ -11,7 +11,8 @@ use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use url::Url;
 
 use crate::env::{self, CALLBACK_PATH, CALLBACK_PORT, Environment};
@@ -19,6 +20,8 @@ use crate::store::{self, Credentials};
 
 /// The longest the command line waits for the browser to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+/// The longest one connection to the callback may take to send its request.
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
 
 fn random() -> String {
     let mut bytes = [0u8; 32];
@@ -107,61 +110,74 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
 
 /// Answers the browser at the callback and returns its code. Any page can call
 /// the callback, so only an answer with this sign-in's `state` ends the wait.
+/// Connections are answered side by side: a browser may open one and send
+/// nothing on it.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
+    let mut open = JoinSet::new();
     loop {
-        let (mut socket, _) = listener.accept().await?;
-        let mut buffer = vec![0u8; 8192];
-        let n = socket.read(&mut buffer).await?;
-        let request = String::from_utf8_lossy(&buffer[..n]);
-        let Some(target) = request
-            .lines()
-            .next()
-            .and_then(|line| line.split(' ').nth(1))
-        else {
-            continue;
-        };
-        let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
-        if url.path() != CALLBACK_PATH {
-            let _ = socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            continue;
-        }
-        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        let ours = get("state").as_deref() == Some(state);
-        let (status, body, result) = match (get("code"), get("error")) {
-            (Some(code), None) if ours => (
-                "200 OK",
-                "Signed in. You can close this tab and return to the terminal.",
-                Some(Ok(code)),
-            ),
-            (_, Some(error)) if ours => (
-                "400 Bad Request",
-                "Sign-in was not completed. Return to the terminal.",
-                Some(Err(anyhow::anyhow!(
-                    "sign-in failed: {}",
-                    crate::printable(&error)
-                ))),
-            ),
-            _ => (
-                "400 Bad Request",
-                "This sign-in does not match the one the terminal started.",
-                None,
-            ),
-        };
-        let page = format!(
-            "<!doctype html><meta charset=utf-8><title>ToolRelay</title><p style=\"font:16px system-ui;margin:3rem\">{body}</p>"
-        );
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        );
-        let _ = socket.write_all(reply.as_bytes()).await;
-        if let Some(result) = result {
-            return result;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                let state = state.to_owned();
+                open.spawn(async move { answer(socket, &state).await });
+            }
+            Some(answered) = open.join_next() => {
+                if let Ok(Some(result)) = answered {
+                    return result;
+                }
+            }
         }
     }
+}
+
+/// Answers one connection to the callback: `Some` when it ends the sign-in.
+async fn answer(mut socket: TcpStream, state: &str) -> Option<Result<String>> {
+    let mut buffer = vec![0u8; 8192];
+    let n = tokio::time::timeout(REQUEST_WAIT, socket.read(&mut buffer))
+        .await
+        .ok()?
+        .ok()?;
+    let request = String::from_utf8_lossy(&buffer[..n]);
+    let target = request.lines().next()?.split(' ').nth(1)?;
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    if url.path() != CALLBACK_PATH {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return None;
+    }
+    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let ours = get("state").as_deref() == Some(state);
+    let (status, body, result) = match (get("code"), get("error")) {
+        (Some(code), None) if ours => (
+            "200 OK",
+            "Signed in. You can close this tab and return to the terminal.",
+            Some(Ok(code)),
+        ),
+        (_, Some(error)) if ours => (
+            "400 Bad Request",
+            "Sign-in was not completed. Return to the terminal.",
+            Some(Err(anyhow::anyhow!(
+                "sign-in failed: {}",
+                crate::printable(&error)
+            ))),
+        ),
+        _ => (
+            "400 Bad Request",
+            "This sign-in does not match the one the terminal started.",
+            None,
+        ),
+    };
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><title>ToolRelay</title><p style=\"font:16px system-ui;margin:3rem\">{body}</p>"
+    );
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = socket.write_all(reply.as_bytes()).await;
+    result
 }
 
 /// A current access token for `env`: the saved one, refreshed when it has
@@ -247,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn only_an_answer_with_the_right_state_ends_the_wait() {
         async fn call(at: std::net::SocketAddr, query: &str) {
-            let mut socket = tokio::net::TcpStream::connect(at).await.unwrap();
+            let mut socket = TcpStream::connect(at).await.unwrap();
             let request = format!("GET {CALLBACK_PATH}?{query} HTTP/1.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             socket.read_to_end(&mut Vec::new()).await.unwrap();
@@ -261,11 +277,18 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let at = listener.local_addr().unwrap();
-            let (got, ()) = tokio::join!(wait_for_code(&listener, "ours"), async {
-                call(at, "error=access_denied").await;
-                call(at, "code=stolen&state=theirs").await;
-                call(at, answer).await;
-            });
+            let answered = async {
+                tokio::join!(wait_for_code(&listener, "ours"), async {
+                    // A browser's preconnect: open, and silent.
+                    let _silent = TcpStream::connect(at).await.unwrap();
+                    call(at, "error=access_denied").await;
+                    call(at, "code=stolen&state=theirs").await;
+                    call(at, answer).await;
+                })
+            };
+            let (got, ()) = tokio::time::timeout(REQUEST_WAIT / 2, answered)
+                .await
+                .unwrap();
             let got = got.map_err(|e| e.to_string());
             assert_eq!(got.as_deref().map_err(String::as_str), expected);
         }
