@@ -169,10 +169,22 @@ fn state_dir(home: &Path, env: &Environment, person: Uuid, name: &str) -> PathBu
         .join(name)
 }
 
-/// The paths in the drive of the changes in a mount's state that ToolRelay has
-/// not taken, read from `palimp-drived`'s journal. A line this program cannot
+/// The paths in the drive of the changes that ToolRelay has not taken.
+#[derive(Default)]
+struct Unsent {
+    /// Sent by the next mount.
+    waiting: Vec<String>,
+    /// Refused by ToolRelay: they wait for a `retry` or `discard`.
+    parked: Vec<String>,
+}
+
+const PARKED: &str = "ToolRelay refused these, and no mount sends them by itself. While the drive \
+                      is mounted, write {\"op\": \"retry\", \"path\": \"<path>\"} to .kb/control in \
+                      it to send one again, or \"discard\" in place of \"retry\" to drop it";
+
+/// The changes in a mount's state that ToolRelay has not taken, read from `palimp-drived`'s journal. A line this program cannot
 /// read counts as one.
-fn unsent(state: &Path, name: &str) -> Result<Vec<String>> {
+fn unsent(state: &Path, name: &str) -> Result<Unsent> {
     #[derive(Deserialize)]
     #[serde(tag = "t", rename_all = "snake_case")]
     enum Line {
@@ -188,53 +200,90 @@ fn unsent(state: &Path, name: &str) -> Result<Vec<String>> {
     let log = state.join("drived").join(name).join("journal").join("log");
     let text = match std::fs::read(&log) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unsent::default()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", log.display())),
     };
     let mut entries = BTreeMap::new();
-    let mut unreadable = Vec::new();
+    let mut found = Unsent::default();
     // A crash can cut off the last line; it was not finished then.
     for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
         match serde_json::from_str(line) {
             Ok(Line::Put { seq, state, path }) if state != "answered" => {
-                entries.insert(seq, crate::printable(&path));
+                entries.insert(seq, (state == "parked", crate::printable(&path)));
             }
             Ok(Line::Put { seq, .. } | Line::Gone { seq }) => {
                 entries.remove(&seq);
             }
-            Err(_) => unreadable.push("(a change this version cannot read)".to_owned()),
+            Err(_) => found
+                .waiting
+                .push("(a change this version cannot read)".to_owned()),
         }
     }
-    Ok(entries.into_values().chain(unreadable).collect())
+    for (parked, path) in entries.into_values() {
+        if parked {
+            found.parked.push(path);
+        } else {
+            found.waiting.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// At most 20 of `paths`, one a line.
+fn listed(paths: &[String]) -> String {
+    let mut text: String = paths.iter().take(20).map(|p| format!("\n  {p}")).collect();
+    if paths.len() > 20 {
+        text += &format!("\n  and {} more", paths.len() - 20);
+    }
+    text
 }
 
 /// Refuses to mount while the state folder of older versions, which all
 /// persons shared, holds unsent changes: nothing says whose they are.
 fn refuse_shared_state(home: &Path, state: &Path, name: &str) -> Result<()> {
     let shared = home.join("mounts").join(name);
-    let mut changes = unsent(&shared, name)?;
-    if changes.is_empty() {
+    let changes = unsent(&shared, name)?;
+    if changes.waiting.is_empty() && changes.parked.is_empty() {
+        let local = shared.join("drived").join(name).join("local");
+        if std::fs::read_dir(&local).is_ok_and(|mut files| files.next().is_some()) {
+            eprintln!(
+                "Files that .kbignore kept on this computer in earlier mounts are not in this \
+                 one; they are in {}.",
+                local.display()
+            );
+        }
         return Ok(());
     }
-    let more = changes.len().saturating_sub(20);
-    changes.truncate(20);
-    if more > 0 {
-        changes.push(format!("and {more} more"));
+    let mut text = "nothing was mounted: an earlier version of this program left changes to this \
+                    drive unsent, and does not say who made them."
+        .to_owned();
+    if !changes.waiting.is_empty() {
+        text += &format!("\nWaiting to be sent:{}", listed(&changes.waiting));
     }
-    if let Some(parent) = state.parent() {
-        std::fs::create_dir_all(parent)?;
+    if !changes.parked.is_empty() {
+        text += &format!("\n{PARKED}:{}", listed(&changes.parked));
     }
-    bail!(
-        "nothing was mounted: an earlier version of this program left changes to this drive \
-         unsent, and does not say who made them:\n  {}\n\
-         If you made them, this makes them yours, and the next mount sends them:\n  \
-         mv '{}' '{}'\n\
-         If someone else did, they can do the same after signing in; to mount before that, \
-         move the folder aside.",
-        changes.join("\n  "),
-        shared.display(),
-        state.display()
-    )
+    let (shared, own) = (shared.display(), state.display());
+    // A move into a folder that exists would hide the changes inside it.
+    if state.try_exists()? {
+        text += &format!(
+            "\nThey are in {shared}. Move that folder aside to mount without them. If you made \
+             them and want to send them: rename your own folder {own} to a name that is free, \
+             move the old folder to exactly that place, mount, and unmount once they are sent. \
+             Then put your own folder back the same way: it may hold changes too."
+        );
+    } else {
+        if let Some(parent) = state.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        text += &format!(
+            "\nIf you made them, this makes them yours, and the next mount goes on with them:\n  \
+             mv '{shared}' '{own}'\n\
+             If someone else did, they can do the same after signing in; to mount before that, \
+             move the folder aside."
+        );
+    }
+    bail!(text)
 }
 
 /// Another person signed in while a mount runs.
@@ -430,12 +479,16 @@ async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Res
     if !status.success() {
         eprintln!("palimp-drived ended with {status}");
     }
-    let left = unsent(state, name)?.len();
-    if left > 0 {
+    let left = unsent(state, name)?;
+    if !left.waiting.is_empty() {
         eprintln!(
-            "Changes that could not be sent: {left}. They are kept on this computer and sent when \
-             you, signed in as the same person, mount this workspace again."
+            "Changes that could not be sent: {}. They are kept on this computer and sent when \
+             you, signed in as the same person, mount this workspace again.",
+            left.waiting.len()
         );
+    }
+    if !left.parked.is_empty() {
+        eprintln!("{PARKED}:{}", listed(&left.parked));
     }
     Ok(())
 }
@@ -717,7 +770,15 @@ exit 1
         let error = refuse_shared_state(&home, &state, "w-1")
             .unwrap_err()
             .to_string();
-        assert!(error.contains("\n  /waits.md\n  /refused.md\n"), "{error}");
+        assert!(error.contains(":\n  /waits.md\n"), "{error}");
+        assert!(error.contains(":\n  /refused.md\n"), "{error}");
+        assert!(error.contains("\n  mv '"), "{error}");
+        // Into a folder that exists, `mv` would nest the old one, unseen.
+        std::fs::create_dir_all(&state).unwrap();
+        let error = refuse_shared_state(&home, &state, "w-1")
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("mv '"), "{error}");
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
