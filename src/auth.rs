@@ -11,14 +11,18 @@ use rand::RngCore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use url::Url;
+use uuid::Uuid;
 
 use crate::env::{self, CALLBACK_PATH, CALLBACK_PORT, Environment};
 use crate::store::{self, Credentials};
 
 /// The longest the command line waits for the browser to come back.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+/// The longest one connection to the callback may take to send its request.
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
 
 fn random() -> String {
     let mut bytes = [0u8; 32];
@@ -107,61 +111,90 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
 
 /// Answers the browser at the callback and returns its code. Any page can call
 /// the callback, so only an answer with this sign-in's `state` ends the wait.
+/// Connections are answered side by side: a browser may open one and send
+/// nothing on it.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
+    let mut open = JoinSet::new();
     loop {
-        let (mut socket, _) = listener.accept().await?;
-        let mut buffer = vec![0u8; 8192];
-        let n = socket.read(&mut buffer).await?;
-        let request = String::from_utf8_lossy(&buffer[..n]);
-        let Some(target) = request
-            .lines()
-            .next()
-            .and_then(|line| line.split(' ').nth(1))
-        else {
-            continue;
-        };
-        let url = Url::parse(&format!("http://127.0.0.1{target}"))?;
-        if url.path() != CALLBACK_PATH {
-            let _ = socket
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            continue;
-        }
-        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
-        let ours = get("state").as_deref() == Some(state);
-        let (status, body, result) = match (get("code"), get("error")) {
-            (Some(code), None) if ours => (
-                "200 OK",
-                "Signed in. You can close this tab and return to the terminal.",
-                Some(Ok(code)),
-            ),
-            (_, Some(error)) if ours => (
-                "400 Bad Request",
-                "Sign-in was not completed. Return to the terminal.",
-                Some(Err(anyhow::anyhow!(
-                    "sign-in failed: {}",
-                    crate::printable(&error)
-                ))),
-            ),
-            _ => (
-                "400 Bad Request",
-                "This sign-in does not match the one the terminal started.",
-                None,
-            ),
-        };
-        let page = format!(
-            "<!doctype html><meta charset=utf-8><title>ToolRelay</title><p style=\"font:16px system-ui;margin:3rem\">{body}</p>"
-        );
-        let reply = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-            page.len()
-        );
-        let _ = socket.write_all(reply.as_bytes()).await;
-        if let Some(result) = result {
-            return result;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (socket, _) = accepted?;
+                let state = state.to_owned();
+                open.spawn(async move { answer(socket, &state).await });
+            }
+            Some(answered) = open.join_next() => {
+                if let Ok(Some(result)) = answered {
+                    return result;
+                }
+            }
         }
     }
+}
+
+/// Answers one connection to the callback: `Some` when it ends the sign-in.
+async fn answer(mut socket: TcpStream, state: &str) -> Option<Result<String>> {
+    let mut buffer = vec![0u8; 8192];
+    let n = tokio::time::timeout(REQUEST_WAIT, socket.read(&mut buffer))
+        .await
+        .ok()?
+        .ok()?;
+    let request = String::from_utf8_lossy(&buffer[..n]);
+    let target = request.lines().next()?.split(' ').nth(1)?;
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+    if url.path() != CALLBACK_PATH {
+        let _ = socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return None;
+    }
+    let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let ours = get("state").as_deref() == Some(state);
+    let (status, body, result) = match (get("code"), get("error")) {
+        (Some(code), None) if ours => (
+            "200 OK",
+            "Signed in. You can close this tab and return to the terminal.",
+            Some(Ok(code)),
+        ),
+        (_, Some(error)) if ours => (
+            "400 Bad Request",
+            "Sign-in was not completed. Return to the terminal.",
+            Some(Err(anyhow::anyhow!(
+                "sign-in failed: {}",
+                crate::printable(&error)
+            ))),
+        ),
+        _ => (
+            "400 Bad Request",
+            "This sign-in does not match the one the terminal started.",
+            None,
+        ),
+    };
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><title>ToolRelay</title><p style=\"font:16px system-ui;margin:3rem\">{body}</p>"
+    );
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = socket.write_all(reply.as_bytes()).await;
+    result
+}
+
+/// Whose sign-in `access` is: the `sub` of its claims. ToolRelay checks the
+/// token; here it only tells one person from another.
+pub fn person(access: &str) -> Result<Uuid> {
+    #[derive(Deserialize)]
+    struct Claims {
+        sub: Uuid,
+    }
+    access
+        .split('.')
+        .nth(1)
+        .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
+        .and_then(|claims| serde_json::from_slice::<Claims>(&claims).ok())
+        .map(|claims| claims.sub)
+        .context("the sign-in does not say whose it is")
 }
 
 /// A current access token for `env`: the saved one, refreshed when it has
@@ -185,19 +218,7 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     let Some(refresh) = credentials.refresh_token.clone() else {
         bail!("your sign-in has expired; run `{}`", env.login());
     };
-    let reply = client
-        .post(format!("{}/oauth2/token", env.auth))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", env.client_id),
-            ("refresh_token", refresh.as_str()),
-        ])
-        .send()
-        .await?;
-    if !reply.status().is_success() {
-        bail!("your sign-in has expired; run `{}`", env.login());
-    }
-    let reply: TokenReply = reply.json().await?;
+    let reply = renew(env, client, &refresh).await?;
     credentials.access_token = reply.access_token;
     credentials.expires_at = store::now() + reply.expires_in;
     if reply.refresh_token.is_some() {
@@ -205,6 +226,34 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     }
     store::save_credentials(&credentials)?;
     Ok(credentials.access_token)
+}
+
+/// New tokens for the refresh token `refresh`. Only the sign-in service's
+/// `invalid_grant` means that the sign-in has ended.
+async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Result<TokenReply> {
+    let reply = client
+        .post(format!("{}/oauth2/token", env.auth))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", env.client_id),
+            ("refresh_token", refresh),
+        ])
+        .send()
+        .await
+        .context("could not reach the sign-in service")?;
+    let status = reply.status();
+    if status.is_success() {
+        return Ok(reply.json().await?);
+    }
+    let value: serde_json::Value = reply.json().await.unwrap_or_default();
+    let error = value["error"].as_str().unwrap_or_default();
+    if error == "invalid_grant" {
+        bail!("your sign-in has expired; run `{}`", env.login());
+    }
+    bail!(
+        "the sign-in service did not renew your sign-in ({status} {})",
+        crate::printable(error)
+    )
 }
 
 /// Signs out: forgets the session here and revokes it. A session that could
@@ -247,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn only_an_answer_with_the_right_state_ends_the_wait() {
         async fn call(at: std::net::SocketAddr, query: &str) {
-            let mut socket = tokio::net::TcpStream::connect(at).await.unwrap();
+            let mut socket = TcpStream::connect(at).await.unwrap();
             let request = format!("GET {CALLBACK_PATH}?{query} HTTP/1.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             socket.read_to_end(&mut Vec::new()).await.unwrap();
@@ -261,13 +310,44 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let at = listener.local_addr().unwrap();
-            let (got, ()) = tokio::join!(wait_for_code(&listener, "ours"), async {
-                call(at, "error=access_denied").await;
-                call(at, "code=stolen&state=theirs").await;
-                call(at, answer).await;
-            });
+            let answered = async {
+                tokio::join!(wait_for_code(&listener, "ours"), async {
+                    // A browser's preconnect: open, and silent.
+                    let _silent = TcpStream::connect(at).await.unwrap();
+                    call(at, "error=access_denied").await;
+                    call(at, "code=stolen&state=theirs").await;
+                    call(at, answer).await;
+                })
+            };
+            let (got, ()) = tokio::time::timeout(REQUEST_WAIT / 2, answered)
+                .await
+                .unwrap();
             let got = got.map_err(|e| e.to_string());
             assert_eq!(got.as_deref().map_err(String::as_str), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_invalid_grant_is_an_expired_sign_in() {
+        let mut answers = [
+            (400, r#"{"error":"invalid_grant"}"#),
+            (429, r#"{"error":"too_many_requests"}"#),
+            (503, "down"),
+        ]
+        .into_iter();
+        let env = crate::fake::serve(move |_, _| {
+            let (status, body) = answers.next().unwrap();
+            (status, body.to_owned())
+        })
+        .await;
+        let client = reqwest::Client::new();
+        for expected in [
+            "your sign-in has expired; run `toolrelay login --env preview`",
+            "the sign-in service did not renew your sign-in (429 Too Many Requests too_many_requests)",
+            "the sign-in service did not renew your sign-in (503 Service Unavailable )",
+        ] {
+            let error = renew(&env, &client, "r").await.err().unwrap();
+            assert_eq!(error.to_string(), expected);
         }
     }
 }
