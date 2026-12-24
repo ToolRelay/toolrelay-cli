@@ -201,19 +201,7 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     let Some(refresh) = credentials.refresh_token.clone() else {
         bail!("your sign-in has expired; run `{}`", env.login());
     };
-    let reply = client
-        .post(format!("{}/oauth2/token", env.auth))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", env.client_id),
-            ("refresh_token", refresh.as_str()),
-        ])
-        .send()
-        .await?;
-    if !reply.status().is_success() {
-        bail!("your sign-in has expired; run `{}`", env.login());
-    }
-    let reply: TokenReply = reply.json().await?;
+    let reply = renew(env, client, &refresh).await?;
     credentials.access_token = reply.access_token;
     credentials.expires_at = store::now() + reply.expires_in;
     if reply.refresh_token.is_some() {
@@ -221,6 +209,34 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     }
     store::save_credentials(&credentials)?;
     Ok(credentials.access_token)
+}
+
+/// New tokens for the refresh token `refresh`. Only the sign-in service's
+/// `invalid_grant` means that the sign-in has ended.
+async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Result<TokenReply> {
+    let reply = client
+        .post(format!("{}/oauth2/token", env.auth))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", env.client_id),
+            ("refresh_token", refresh),
+        ])
+        .send()
+        .await
+        .context("could not reach the sign-in service")?;
+    let status = reply.status();
+    if status.is_success() {
+        return Ok(reply.json().await?);
+    }
+    let value: serde_json::Value = reply.json().await.unwrap_or_default();
+    let error = value["error"].as_str().unwrap_or_default();
+    if error == "invalid_grant" {
+        bail!("your sign-in has expired; run `{}`", env.login());
+    }
+    bail!(
+        "the sign-in service did not renew your sign-in ({status} {})",
+        crate::printable(error)
+    )
 }
 
 /// Signs out: forgets the session here and revokes it. A session that could
@@ -291,6 +307,30 @@ mod tests {
                 .unwrap();
             let got = got.map_err(|e| e.to_string());
             assert_eq!(got.as_deref().map_err(String::as_str), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_invalid_grant_is_an_expired_sign_in() {
+        let mut answers = [
+            (400, r#"{"error":"invalid_grant"}"#),
+            (429, r#"{"error":"too_many_requests"}"#),
+            (503, "down"),
+        ]
+        .into_iter();
+        let env = crate::fake::serve(move |_, _| {
+            let (status, body) = answers.next().unwrap();
+            (status, body.to_owned())
+        })
+        .await;
+        let client = reqwest::Client::new();
+        for expected in [
+            "your sign-in has expired; run `toolrelay login --env preview`",
+            "the sign-in service did not renew your sign-in (429 Too Many Requests too_many_requests)",
+            "the sign-in service did not renew your sign-in (503 Service Unavailable )",
+        ] {
+            let error = renew(&env, &client, "r").await.err().unwrap();
+            assert_eq!(error.to_string(), expected);
         }
     }
 }

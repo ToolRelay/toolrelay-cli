@@ -52,7 +52,7 @@ until it does, its commands say so and only `--env preview` works.
   enrolls a new one. The Console's Devices page lists and revokes your
   devices; `toolrelay devices` lists them. A revoked device stays revoked
   until you run `toolrelay login` again, which revokes this computer's
-  devices and enrolls new ones on the next mounts.
+  devices; running mounts and the next ones enroll new devices.
 - **Mounting** asks ToolRelay for a drive token and storage credentials as
   this computer's device: the request carries a five-minute token of the
   device, which your sign-in and a proof of the device's key obtain, and a

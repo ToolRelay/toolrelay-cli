@@ -156,6 +156,25 @@ async fn first_token(
     device.mount_token(env, client, false).await
 }
 
+/// The mount's next drive token. A failed try drops `device`, so the next one
+/// opens it again: a new sign-in revokes and forgets the one the mount holds.
+async fn next_token(
+    env: &Environment,
+    client: &reqwest::Client,
+    workspace: Uuid,
+    name: &str,
+    device: &mut Option<Device>,
+    write: bool,
+) -> Result<MountToken> {
+    let mut current = match device.take() {
+        Some(device) => device,
+        None => Device::open(env, client, workspace, name).await?,
+    };
+    let token = current.mount_token(env, client, write).await?;
+    *device = Some(current);
+    Ok(token)
+}
+
 /// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C; `name`
 /// names this computer if the mount enrolls it as a device.
 pub async fn mount(
@@ -172,10 +191,12 @@ pub async fn mount(
         bail!("{} is not empty; mount into an empty folder", dir.display());
     }
     let mut device = Device::open(env, client, workspace, name).await?;
+    let device_name = name;
     let name = format!("w-{}", &workspace.simple().to_string()[..12]);
     let state = store::home()?.join("mounts").join(&name);
     let token_file = state.join("token");
     let token = first_token(env, client, &mut device, !read_only).await?;
+    let mut device = Some(device);
     let write = token.write;
     let credentials_file = state.join("storage.json");
     let config_file = state.join("drived.toml");
@@ -225,7 +246,7 @@ pub async fn mount(
                 return Ok(());
             }
             () = tokio::time::sleep(wait) => {
-                match device.mount_token(env, client, write).await {
+                match next_token(env, client, workspace, device_name, &mut device, write).await {
                     Ok(next) => {
                         // Credentials first: a new token never runs ahead of them.
                         if let Some(storage) = &next.storage {
@@ -235,8 +256,8 @@ pub async fn mount(
                         expires_at = expiry(&next);
                     }
                     Err(e) => {
-                        // Offline or signed out: the mount keeps working from its
-                        // journal and catches up when a token can be fetched again.
+                        // Offline, signed out or signed in anew: the mount keeps working
+                        // from its journal and catches up when a token can be fetched again.
                         eprintln!("Could not renew the drive token: {e:#}. Trying again.");
                         expires_at = store::now() + RENEW_BEFORE + RETRY.as_secs();
                     }
@@ -292,6 +313,8 @@ pub fn unmount(dir: &Path) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn token(storage: bool) -> MountToken {
@@ -359,5 +382,74 @@ mod tests {
         // Already late, or past expiry: renew now.
         assert_eq!(renew_in(1_000, 900), Duration::ZERO);
         assert_eq!(renew_in(1_000, 2_000), Duration::ZERO);
+    }
+
+    /// Runs itself again in a process of its own, whose `TOOLRELAY_HOME` is a
+    /// new directory.
+    #[tokio::test]
+    async fn a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in() {
+        let test = "mount::tests::a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in";
+        if std::env::var_os("TOOLRELAY_TEST_CHILD").is_none() {
+            let home = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact"])
+                .env("TOOLRELAY_TEST_CHILD", "1")
+                .env("TOOLRELAY_HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && out.contains("1 passed"), "{out}");
+            return;
+        }
+        // The one identity the workspace holds as active.
+        let active = Arc::new(Mutex::new(String::new()));
+        let held = active.clone();
+        let env = crate::fake::serve(move |head, body| {
+            let mut active = held.lock().unwrap();
+            let path = head.split(' ').nth(1).unwrap();
+            if path.ends_with("/capabilities") {
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                if body["change"]["action"] == "enroll_device" {
+                    *active = body["key"].as_str().unwrap().to_owned();
+                }
+                (200, r#"{"value":{"version":1}}"#.into())
+            } else if path.ends_with("/capability-token") {
+                if !active.is_empty() && body.contains(&*active) {
+                    (200, r#"{"access_token":"c"}"#.into())
+                } else {
+                    (400, r#"{"error":"invalid_grant"}"#.into())
+                }
+            } else {
+                assert!(path.ends_with("/drive/mount-token"), "{path}");
+                let token = serde_json::json!({
+                    "token": "t", "expires_at": 1, "drive": Uuid::nil(), "write": true,
+                    "endpoint": "https://drive", "storage": null,
+                });
+                (200, token.to_string())
+            }
+        })
+        .await;
+        store::save_credentials(&store::Credentials {
+            env: env.name.into(),
+            access_token: "a".into(),
+            refresh_token: None,
+            expires_at: store::now() + 3_600,
+        })
+        .unwrap();
+        let client = reqwest::Client::new();
+        let mut device = None;
+        let mut next = async || {
+            next_token(&env, &client, Uuid::from_u128(7), "me", &mut device, true)
+                .await
+                .is_ok()
+        };
+        assert!(next().await);
+        // What `toolrelay login` does to this computer's devices.
+        active.lock().unwrap().clear();
+        crate::device::forget_all(&env).unwrap();
+        assert!(!next().await);
+        assert!(next().await);
+        assert!(next().await);
     }
 }
