@@ -14,7 +14,7 @@ pub fn home() -> Result<PathBuf> {
         return Ok(PathBuf::from(dir));
     }
     Ok(dirs::config_dir()
-        .context("no configuration directory on this system")?
+        .context("no configuration directory on this system; set TOOLRELAY_HOME to a folder")?
         .join("toolrelay"))
 }
 
@@ -44,22 +44,25 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         }
         let mut file = options
             .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+            .with_context(|| format!("could not write {}", tmp.display()))?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("could not write {}", path.display()))?;
     Ok(())
 }
 
 pub fn load_credentials() -> Result<Option<Credentials>> {
     let path = home()?.join("credentials.json");
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(Some(
-            serde_json::from_slice(&bytes).context("credentials.json")?,
-        )),
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} is damaged; run `toolrelay login --env <environment>` to replace it",
+                path.display()
+            )
+        })?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("could not read {}", path.display())),
     }
 }
 

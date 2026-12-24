@@ -77,8 +77,10 @@ fn production(client_id: Option<&'static str>) -> Result<Environment> {
         origin: "https://toolrelay.ai",
         auth: "https://auth.toolrelay.ai",
         client_id: client_id.context(
-            "this version cannot sign in to ToolRelay production yet; \
-             add `--env preview` to use the preview, or install a newer version",
+            "ToolRelay production does not accept sign-in from the command line yet, \
+             so nothing was done. Use the preview instead: run the same command with \
+             `--env preview`, first `toolrelay login --env preview`. \
+             A newer version of the command line may know production",
         )?,
     })
 }

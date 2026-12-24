@@ -24,6 +24,10 @@ const RENEW_BEFORE: u64 = 240;
 /// After a failed renewal, try again after this long.
 const RETRY: Duration = Duration::from_secs(20);
 
+pub const NOT_MOUNTED: &str = "nothing was mounted";
+const UNSENT: &str = "Changes that were not sent yet are kept on this computer; \
+                      mount the workspace again to send them.";
+
 /// How long to wait before renewing a token or credentials that expire at
 /// `expires_at`, at `now` (Unix seconds).
 fn renew_in(expires_at: u64, now: u64) -> Duration {
@@ -107,7 +111,7 @@ fn config(
     let storage = token
         .storage
         .as_ref()
-        .context("this ToolRelay environment does not offer desktop mounts yet")?;
+        .context("this ToolRelay environment does not offer drive mounts yet")?;
     Ok(format!(
         "# Written by toolrelay drive mount; rewritten on every mount.
 [daemon]
@@ -201,7 +205,7 @@ fn unsent(state: &Path, name: &str) -> Result<Unsent> {
     let text = match std::fs::read(&log) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Unsent::default()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", log.display())),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", log.display())),
     };
     let mut entries = BTreeMap::new();
     let mut found = Unsent::default();
@@ -344,30 +348,46 @@ impl Renewal<'_> {
     }
 }
 
-/// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C or another
-/// person's sign-in; `name` names this computer if the mount enrolls it as a
+/// Mounts `workspace`, called `label` in messages, at `dir` and keeps it
+/// mounted until Ctrl-C or another person's sign-in; `name` names this computer if the mount enrolls it as a
 /// device.
 pub async fn mount(
     env: &Environment,
     client: &reqwest::Client,
     workspace: Uuid,
+    label: &str,
     dir: &Path,
     read_only: bool,
     name: &str,
 ) -> Result<()> {
     let dir = std::path::absolute(dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    if std::fs::read_dir(&dir)?.next().is_some() {
-        bail!("{} is not empty; mount into an empty folder", dir.display());
+    let mut entries = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::read_dir(&dir))
+        .with_context(|| {
+            format!(
+                "nothing was mounted: cannot use {0}; if an earlier mount is still there, \
+                 run `toolrelay drive unmount {0}`",
+                dir.display()
+            )
+        })?;
+    if entries.next().is_some() {
+        bail!(
+            "nothing was mounted: {} is not empty; choose an empty folder",
+            dir.display()
+        );
     }
-    let access = auth::access_token(env, client).await?;
+    let access = auth::access_token(env, client).await.context(NOT_MOUNTED)?;
     let person = auth::person(&access)?;
     let mount_name = format!("w-{}", &workspace.simple().to_string()[..12]);
     let home = store::home()?;
     let state = state_dir(&home, env, person, &mount_name);
     refuse_shared_state(&home, &state, &mount_name)?;
-    let mut device = Device::open(env, client, &access, workspace, name).await?;
-    let token = first_token(env, client, &access, &mut device, !read_only).await?;
+    let mut device = Device::open(env, client, &access, workspace, name)
+        .await
+        .context(NOT_MOUNTED)?;
+    let token = first_token(env, client, &access, &mut device, !read_only)
+        .await
+        .context(NOT_MOUNTED)?;
     let mut renewal = Renewal {
         env,
         client,
@@ -386,7 +406,8 @@ pub async fn mount(
         &token,
         &renewal.token_file,
         &renewal.credentials_file,
-    )?;
+    )
+    .context(NOT_MOUNTED)?;
     renewal.keep(&token)?;
     store::write_private(&config_file, text.as_bytes())?;
     let transport = if cfg!(target_os = "linux") {
@@ -395,7 +416,7 @@ pub async fn mount(
         "nfs"
     };
     eprintln!(
-        "Mounting workspace {workspace} at {} ({}). Press Ctrl-C to unmount.",
+        "Mounting {label} at {} ({}). Press Ctrl-C to unmount.",
         dir.display(),
         if token.write {
             "read and write"
@@ -413,7 +434,8 @@ pub async fn mount(
         .arg(&dir)
         .kill_on_drop(false)
         .spawn()
-        .context("starting palimp-drived; reinstall the command line if it is missing")?;
+        .context("nothing was mounted: could not start palimp-drived; if it is missing, install the command line again")?;
+    let mut failed = false;
     let mut lapses_at = token.expires_at;
     let mut expires_at = expiry(&token);
     loop {
@@ -422,7 +444,11 @@ pub async fn mount(
             status = child.wait() => {
                 let status = status?;
                 if status.success() { return Ok(()); }
-                bail!("the mount ended: {status}");
+                bail!(
+                    "palimp-drived ended ({status}), so the drive does not work. If {0} still \
+                     looks mounted, run `toolrelay drive unmount {0}`. {UNSENT}",
+                    dir.display()
+                );
             }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("Unmounting; unsent changes are sent first.");
@@ -431,8 +457,13 @@ pub async fn mount(
             () = tokio::time::sleep(wait) => {
                 match renewal.next().await {
                     Ok(next) => {
-                        lapses_at = next.expires_at;
                         expires_at = expiry(&next);
+                        if failed {
+                            let works = if store::now() < lapses_at { "" } else { " The drive works again." };
+                            eprintln!("Renewed the drive token.{works}");
+                            failed = false;
+                        }
+                        lapses_at = next.expires_at;
                     }
                     Err(e) if e.is::<OtherPerson>() => {
                         eprintln!(
@@ -440,9 +471,10 @@ pub async fn mount(
                              drive; unsent changes are sent first, as yours."
                         );
                         end(&mut child, &state, &mount_name).await?;
-                        bail!("the drive was unmounted: {e}; sign in again to mount it");
+                        bail!("the drive was unmounted: {e}; run `{}` to mount it again as yourself", env.login());
                     }
                     Err(e) => {
+                        failed = true;
                         eprintln!(
                             "Could not renew the drive token: {e:#}. {}",
                             lapse(lapses_at, store::now())
@@ -461,11 +493,11 @@ fn lapse(lapses_at: u64, now: u64) -> String {
     let left = lapses_at.saturating_sub(now);
     if left > 0 {
         format!(
-            "Trying again. If that keeps failing, programs cannot read or write the drive \
+            "The mount keeps trying by itself. If that keeps failing, programs cannot read or write the drive \
              after {left} seconds, until it works again."
         )
     } else {
-        "Trying again. Until that works, programs cannot read or write the drive; \
+        "The mount keeps trying by itself. Until that works, programs cannot read or write the drive; \
          changes already made are kept and sent then."
             .to_owned()
     }
@@ -521,17 +553,24 @@ pub fn unmount(dir: &Path) -> Result<()> {
                     .arg("-u")
                     .arg(dir)
                     .status()
-            })?
+            })
     } else if cfg!(windows) {
         std::process::Command::new("umount")
             .arg("-f")
             .arg(dir)
-            .status()?
+            .status()
     } else {
-        std::process::Command::new("umount").arg(dir).status()?
-    };
+        std::process::Command::new("umount").arg(dir).status()
+    }
+    .context(
+        "could not start the system's unmount tool; on Linux it comes with the fuse3 package",
+    )?;
     if !status.success() {
-        bail!("could not unmount {}", dir.display());
+        bail!(
+            "could not unmount {}; if a drive is mounted there, close the programs that use it \
+             and try again",
+            dir.display()
+        );
     }
     Ok(())
 }
@@ -715,7 +754,7 @@ exit 1
         let client = reqwest::Client::new();
         sign_in(&env, 1);
         let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));
-        let run = mount(&env, &client, workspace, &dir, false, "me");
+        let run = mount(&env, &client, workspace, "drive", &dir, false, "me");
         let mut first = String::new();
         let (ended, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), run), async {
             while !home.join("started").exists() {

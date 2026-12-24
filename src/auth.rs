@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
 
+use crate::api;
 use crate::env::{self, CALLBACK_PATH, CALLBACK_PORT, Environment};
 use crate::store::{self, Credentials};
 
@@ -42,14 +43,14 @@ struct TokenReply {
     expires_in: u64,
 }
 
-/// Signs in with the browser, keeps the session on this computer and ends the
-/// one it replaces.
-pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Credentials> {
+/// The browser's part of a sign-in and the tokens it ends in. Keeps nothing.
+async fn browser_sign_in(env: &Environment, client: &reqwest::Client) -> Result<TokenReply> {
     let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
         .await
         .with_context(|| {
             format!(
-                "port {CALLBACK_PORT} on 127.0.0.1 is in use; close what holds it and try again"
+                "could not listen on port {CALLBACK_PORT} of 127.0.0.1, where the browser returns; \
+                 end the other program that uses it, perhaps another `toolrelay login`"
             )
         })?;
     let verifier = random();
@@ -74,7 +75,7 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
     let code = tokio::time::timeout(SIGN_IN_WAIT, wait_for_code(&listener, &state))
         .await
         .context("no sign-in within 5 minutes")??;
-    let reply: TokenReply = client
+    client
         .post(format!("{}/oauth2/token", env.auth))
         .form(&[
             ("grant_type", "authorization_code"),
@@ -84,11 +85,24 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
             ("code_verifier", verifier.as_str()),
         ])
         .send()
-        .await?
+        .await
+        .context("could not reach the sign-in service; check your connection")?
         .error_for_status()
         .context("the sign-in service refused the code")?
         .json()
-        .await?;
+        .await
+        .context("could not read the sign-in service's answer")
+}
+
+/// Signs in with the browser, keeps the session on this computer and ends the
+/// one it replaces.
+pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Credentials> {
+    let reply = browser_sign_in(env, client).await.with_context(|| {
+        format!(
+            "the sign-in did not finish, and nothing was changed; run `{}` to try again",
+            env.login()
+        )
+    })?;
     // Read before it is replaced; an unreadable one cannot be revoked.
     let replaced = store::load_credentials().ok().flatten();
     let credentials = Credentials {
@@ -194,7 +208,7 @@ pub fn person(access: &str) -> Result<Uuid> {
         .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
         .and_then(|claims| serde_json::from_slice::<Claims>(&claims).ok())
         .map(|claims| claims.sub)
-        .context("the sign-in does not say whose it is")
+        .context("your saved sign-in does not say whose it is; run `toolrelay login --env <environment>`")
 }
 
 /// A current access token for `env`: the saved one, refreshed when it has
@@ -205,7 +219,7 @@ pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result
     };
     if credentials.env != env.name {
         bail!(
-            "signed in to {}, not {}; run `{}`, or add `--env {}`",
+            "you are signed in to {}, not {}; run `{}`, or add `--env {}` to the command",
             credentials.env,
             env.name,
             env.login(),
@@ -240,7 +254,7 @@ async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Re
         ])
         .send()
         .await
-        .context("could not reach the sign-in service")?;
+        .context("could not reach the sign-in service; check your connection")?;
     let status = reply.status();
     if status.is_success() {
         return Ok(reply.json().await?);
@@ -251,18 +265,18 @@ async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Re
         bail!("your sign-in has expired; run `{}`", env.login());
     }
     bail!(
-        "the sign-in service did not renew your sign-in ({status} {})",
-        crate::printable(error)
+        "the sign-in service could not renew your sign-in ({}); you are still signed in, try again in a minute",
+        api::status_line(status, error)
     )
 }
 
 /// Signs out: forgets the session here and revokes it. A session that could
 /// not be revoked is forgotten too, and the error says that it still runs.
 pub async fn logout(client: &reqwest::Client) -> Result<()> {
-    let credentials = store::load_credentials()?;
-    let revoked = match &credentials {
-        Some(credentials) => revoke(client, credentials).await,
-        None => Ok(()),
+    let revoked = match store::load_credentials() {
+        Ok(Some(credentials)) => revoke(client, &credentials).await,
+        Ok(None) => Ok(()),
+        Err(_) => Err(anyhow::anyhow!("the saved sign-in could not be read")),
     };
     store::forget_credentials()?;
     revoked.context(
@@ -343,8 +357,8 @@ mod tests {
         let client = reqwest::Client::new();
         for expected in [
             "your sign-in has expired; run `toolrelay login --env preview`",
-            "the sign-in service did not renew your sign-in (429 Too Many Requests too_many_requests)",
-            "the sign-in service did not renew your sign-in (503 Service Unavailable )",
+            "the sign-in service could not renew your sign-in (429 Too Many Requests too_many_requests); you are still signed in, try again in a minute",
+            "the sign-in service could not renew your sign-in (503 Service Unavailable); you are still signed in, try again in a minute",
         ] {
             let error = renew(&env, &client, "r").await.err().unwrap();
             assert_eq!(error.to_string(), expected);
