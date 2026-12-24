@@ -134,26 +134,19 @@ fn dir(home: &Path, env: &Environment) -> PathBuf {
     home.join("devices").join(env.name)
 }
 
-/// The files of this computer's devices in `env`, by workspace. Releases
-/// before `--env production` kept preview's directly in `devices/`.
+/// The files of this computer's devices in `env`, by workspace.
 fn records(home: &Path, env: &Environment) -> Result<Vec<(Uuid, PathBuf)>> {
-    let mut dirs = vec![dir(home, env)];
-    if env.name == "preview" {
-        dirs.push(home.join("devices"));
-    }
+    let entries = match std::fs::read_dir(dir(home, env)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let mut found = Vec::new();
-    for dir in dirs {
-        let entries = match std::fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            let workspace = path.file_stem().and_then(|s| s.to_str());
-            if let Some(workspace) = workspace.and_then(|s| s.parse().ok()) {
-                found.push((workspace, path));
-            }
+    for entry in entries {
+        let path = entry?.path();
+        let workspace = path.file_stem().and_then(|s| s.to_str());
+        if let Some(workspace) = workspace.and_then(|s| s.parse().ok()) {
+            found.push((workspace, path));
         }
     }
     Ok(found)
@@ -697,36 +690,6 @@ mod tests {
         let (loaded, _) = load(&path).unwrap().unwrap();
         assert_eq!(public_key(&loaded), public_key(&key));
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn preview_finds_the_keys_older_releases_left_in_devices() {
-        let home = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
-        let preview = crate::env::by_name("preview").unwrap();
-        let production = Environment {
-            name: "production",
-            ..preview.clone()
-        };
-        let [old, new, other] = [1, 2, 3].map(Uuid::from_u128);
-        for (dir, workspace) in [
-            (home.join("devices"), old),
-            (dir(&home, &preview), new),
-            (dir(&home, &production), other),
-        ] {
-            store::write_private(&dir.join(format!("{workspace}.json")), b"{}").unwrap();
-        }
-        let workspaces = |env| {
-            let mut found: Vec<_> = records(&home, env)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.0)
-                .collect();
-            found.sort();
-            found
-        };
-        assert_eq!(workspaces(&preview), [old, new]);
-        assert_eq!(workspaces(&production), [other]);
-        std::fs::remove_dir_all(&home).unwrap();
     }
 
     fn lease(status: &str, expires_unix: u64) -> api::Lease {
