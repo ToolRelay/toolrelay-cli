@@ -25,6 +25,9 @@ toolrelay drive mount "My workspace" ~/tr    # mount at an empty folder; Ctrl-C 
 toolrelay drive mount <workspace-id> ~/tr --read-only
 toolrelay devices                            # the computers that mount your workspaces
 toolrelay drive unmount ~/tr                 # after closing the terminal of a mount
+toolrelay export drive "My workspace" ~/export     # its files, links, versions and history
+toolrelay export workspace "My workspace" ~/export # with its settings and activity
+toolrelay export account ~/export                  # everything that is yours
 toolrelay logout
 ```
 
@@ -69,6 +72,14 @@ until it does, its commands say so and only `--env preview` works.
   Kept on this computer: the token and credentials files (readable only by
   you), a chunk cache of up to 2 GiB, and a journal where saves made offline
   wait until the computer is back online.
+
+- **Exports** are made by ToolRelay in the background as ZIP archives, each of
+  which opens alone; the command waits, downloads them, checks their SHA-256
+  and goes on where it stopped when you run it again. Files at well-known
+  places for credentials (`.aws/credentials`, `.ssh/id_*` and the like) are
+  left out and listed unless you add `--credential-files`; a credential in any
+  other file is exported like every file. `--computers` adds the disks of
+  computers you may export. ToolRelay keeps an export for 7 days.
 
 ## Build
 
