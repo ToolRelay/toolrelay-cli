@@ -75,12 +75,23 @@ pub fn denied(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Denied>().is_some()
 }
 
+/// ToolRelay could not be reached or is busy: the same may work later.
+#[derive(Debug)]
+pub struct Later(pub String);
+
+impl std::fmt::Display for Later {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Later {}
+
 /// Sends `request`; an error says that ToolRelay could not be reached.
 pub async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    request
-        .send()
-        .await
-        .context("could not reach ToolRelay; check your connection")
+    request.send().await.context(Later(
+        "could not reach ToolRelay; check your connection".into(),
+    ))
 }
 
 /// `status` and the server's `code`, when it gave one.
@@ -111,7 +122,10 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
             "ToolRelay did not find it ({line}); `{}` lists what you can mount",
             env.command("workspaces")
         ),
-        429 | 500.. => anyhow::anyhow!("ToolRelay is busy or down ({line}); try again in a minute"),
+        429 | 500.. => Later(format!(
+            "ToolRelay is busy or down ({line}); try again in a minute"
+        ))
+        .into(),
         _ => anyhow::anyhow!(
             "ToolRelay refused the request ({line}); if it does so again, install the newest version"
         ),

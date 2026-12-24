@@ -1,10 +1,11 @@
-//! `toolrelay`: sign in to ToolRelay and mount workspace drives on your own
-//! computer (ToolRelay decision 0035).
+//! `toolrelay`: sign in to ToolRelay, mount workspace drives on your own
+//! computer and send events from it (ToolRelay decision 0035).
 
 mod api;
 mod auth;
 mod device;
 mod env;
+mod event;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod fake;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 #[command(
     name = "toolrelay",
     version,
-    about = "Sign in to ToolRelay and mount workspace drives on this computer."
+    about = "Sign in to ToolRelay, mount workspace drives on this computer and send events from it."
 )]
 struct Cli {
     /// The ToolRelay environment: production or preview.
@@ -44,6 +45,41 @@ enum Command {
     /// Workspace drives on this computer.
     #[command(subcommand)]
     Drive(Drive),
+    /// Events of this computer in a workspace.
+    #[command(subcommand)]
+    Event(EventCommand),
+}
+
+#[derive(Subcommand)]
+enum EventCommand {
+    /// Send an event; agents and apps that watch its topic get it. Prints the
+    /// event's ID. Exit code 75: the same command may work later; 65: the
+    /// event is not one ToolRelay takes.
+    Emit {
+        /// The workspace: its ID (one request less), or its name as `toolrelay
+        /// workspaces` lists it.
+        workspace: String,
+        /// What it is about, for example `build.done`; its type in the
+        /// workspace is `device.<topic>`.
+        topic: String,
+        /// Its data, a JSON object of at most 64 KiB; `{}` by default.
+        #[arg(long, conflicts_with = "data_file")]
+        data: Option<String>,
+        /// A file with its data; `-` reads the standard input.
+        #[arg(long)]
+        data_file: Option<PathBuf>,
+        /// Your own ID of the event: the same one again in the topic is the
+        /// same event and is written once. A new one by default.
+        #[arg(long)]
+        id: Option<String>,
+        /// Let every member of the workspace read it, not only you.
+        #[arg(long)]
+        shared: bool,
+        /// This computer's name if the event enrolls it as a device of the
+        /// workspace; its host name by default.
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,7 +165,17 @@ fn line(workspace: &api::Workspace) -> String {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            event::exit_code(&e).into()
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let env = || env::by_name(&cli.env);
     let client = client()?;
@@ -203,6 +249,22 @@ async fn main() -> Result<()> {
             mount::mount(&env, &client, id, &label, &dir, read_only, &name).await?;
         }
         Command::Drive(Drive::Unmount { dir }) => mount::unmount(&dir)?,
+        Command::Event(EventCommand::Emit {
+            workspace,
+            topic,
+            data,
+            data_file,
+            id,
+            shared,
+            name,
+        }) => {
+            let env = env()?;
+            let data = event::data(data, data_file.as_deref())?;
+            let event = event::Event::new(topic, data, id, shared)?;
+            let (workspace, _) = self::workspace(&env, &client, &workspace).await?;
+            let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
+            println!("{}", event.emit(&env, &client, workspace, &name).await?);
+        }
     }
     Ok(())
 }

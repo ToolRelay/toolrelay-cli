@@ -1,8 +1,8 @@
 # toolrelay
 
-The ToolRelay command line. Sign in with your ToolRelay account and mount a
+The ToolRelay command line. Sign in with your ToolRelay account, mount a
 workspace's drive (its knowledge and files), or your personal workspace's
-drive, as a folder on your own computer.
+drive, as a folder on your own computer, and send events from it.
 
 ## Install
 
@@ -25,6 +25,7 @@ toolrelay drive mount "My workspace" ~/tr    # mount at an empty folder; Ctrl-C 
 toolrelay drive mount <workspace-id> ~/tr --read-only
 toolrelay devices                            # the computers that mount your workspaces
 toolrelay drive unmount ~/tr                 # after closing the terminal of a mount
+toolrelay event emit <workspace-id> build.done --data '{"ok": true}'
 toolrelay logout
 ```
 
@@ -53,6 +54,19 @@ until it does, its commands say so and only `--env preview` works.
   devices; `toolrelay devices` lists them. A revoked device stays revoked
   until you run `toolrelay login` again, which revokes this computer's
   devices; running mounts and the next ones enroll new devices.
+- **Events:** `toolrelay event emit <workspace> <topic>` writes one event of
+  the type `device.<topic>` to the workspace and prints its ID; agents and
+  apps that watch the topic get it. The data is a JSON object of at most
+  64 KiB (`--data`, or `--data-file`, `-` for the standard input). Only you
+  can read the event unless you add `--shared`. The first event enrolls this
+  computer as a device, as a mount does, with a grant that allows nothing but
+  sending events. Its five-minute token is kept in `events/` in the command
+  line's directory, readable only by you. Your computers together may send
+  one event a second to a workspace, 60 at once. With `--id` you name the
+  event yourself: sent again, it is written once. The command ends with 0 once
+  the event is written, 75 when the same command may work later (no
+  connection, too many events), 65 when ToolRelay does not take such an event
+  and 1 for anything else, such as an expired sign-in.
 - **Mounting** asks ToolRelay for a drive token and storage credentials as
   this computer's device: the request carries a five-minute token of the
   device, which your sign-in and a proof of the device's key obtain, and a
