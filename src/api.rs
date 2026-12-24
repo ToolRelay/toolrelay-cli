@@ -57,14 +57,14 @@ pub fn api(env: &Environment, path: &str) -> String {
     format!("{}/api/v1/{path}", env.origin)
 }
 
-/// ToolRelay refused the caller access (403): a grant they lack, or a device
-/// that is revoked or no longer theirs.
+/// ToolRelay refused the caller access (403), in words for the person: a grant
+/// they lack, or a device that is revoked or no longer theirs.
 #[derive(Debug)]
 pub struct Denied(pub String);
 
 impl std::fmt::Display for Denied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "you don't have access to that ({})", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -75,18 +75,60 @@ pub fn denied(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Denied>().is_some()
 }
 
+/// ToolRelay could not be reached or is busy: the same may work later.
+#[derive(Debug)]
+pub struct Later(pub String);
+
+impl std::fmt::Display for Later {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Later {}
+
+/// Sends `request`; an error says that ToolRelay could not be reached.
+pub async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    request.send().await.context(Later(
+        "could not reach ToolRelay; check your connection".into(),
+    ))
+}
+
+/// `status` and the server's `code`, when it gave one.
+pub fn status_line(status: reqwest::StatusCode, code: &str) -> String {
+    format!("{status} {}", crate::printable(code))
+        .trim_end()
+        .to_owned()
+}
+
 pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Error {
     let status = reply.status();
     let body = reply.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
-        .and_then(|v| v["code"].as_str().map(crate::printable))
+        .and_then(|v| v["code"].as_str().map(str::to_owned))
         .unwrap_or_default();
+    let line = status_line(status, &code);
     match status.as_u16() {
-        401 => anyhow::anyhow!("your sign-in is not accepted; run `{}`", env.login()),
-        403 => Denied(code).into(),
-        404 => anyhow::anyhow!("not found ({code})"),
-        _ => anyhow::anyhow!("ToolRelay answered {status} {code}"),
+        401 => anyhow::anyhow!(
+            "ToolRelay does not accept your sign-in; run `{}`",
+            env.login()
+        ),
+        403 => Denied(format!(
+            "you don't have access to that ({line}); ask an owner of the workspace for it"
+        ))
+        .into(),
+        404 => anyhow::anyhow!(
+            "ToolRelay did not find it ({line}); `{}` lists what you can mount",
+            env.command("workspaces")
+        ),
+        429 | 500.. => Later(format!(
+            "ToolRelay is busy or down ({line}); try again in a minute"
+        ))
+        .into(),
+        _ => anyhow::anyhow!(
+            "ToolRelay refused the request ({line}); if it does so again, install the newest version"
+        ),
     }
 }
 
@@ -107,20 +149,19 @@ async fn pages<T: DeserializeOwned>(
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let reply = client
+        let request = client
             .get(api(env, path))
             .query(query)
             .query(&cursor.map(|c| [("cursor", c)]))
-            .bearer_auth(token)
-            .send()
-            .await?;
+            .bearer_auth(token);
+        let reply = send(request).await?;
         if !reply.status().is_success() {
             return Err(problem(env, reply).await);
         }
         let page: Page<T> = reply
             .json()
             .await
-            .with_context(|| format!("the list of {path}"))?;
+            .with_context(|| format!("could not read ToolRelay's list of {path}"))?;
         items.extend(page.items);
         cursor = page.next_cursor;
         if cursor.is_none() {
@@ -175,16 +216,13 @@ pub async fn devices(
     client: &reqwest::Client,
     token: &str,
 ) -> Result<Vec<Device>> {
-    let reply = client
-        .get(api(env, "devices"))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let reply = send(client.get(api(env, "devices")).bearer_auth(token)).await?;
     if !reply.status().is_success() {
         return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
-    serde_json::from_value(value["items"].clone()).context("the device list")
+    serde_json::from_value(value["items"].clone())
+        .context("could not read ToolRelay's list of devices")
 }
 
 /// A device identity or grant as the workspace holds it.
@@ -208,14 +246,15 @@ pub async fn capability(
     table: &str,
     key: Uuid,
 ) -> Result<Option<Lease>> {
-    let reply = client
-        .get(api(
-            env,
-            &format!("workspaces/{workspace}/capabilities/{table}/{key}"),
-        ))
-        .bearer_auth(token)
-        .send()
-        .await?;
+    let reply = send(
+        client
+            .get(api(
+                env,
+                &format!("workspaces/{workspace}/capabilities/{table}/{key}"),
+            ))
+            .bearer_auth(token),
+    )
+    .await?;
     if reply.status() == reqwest::StatusCode::FORBIDDEN {
         return Ok(None);
     }
@@ -227,9 +266,9 @@ pub async fn capability(
     if record.is_null() {
         return Ok(None);
     }
-    Ok(Some(
-        serde_json::from_value(record.clone()).context("the capability record")?,
-    ))
+    Ok(Some(serde_json::from_value(record.clone()).context(
+        "could not read what ToolRelay holds of this computer's device",
+    )?))
 }
 
 /// Applies `change` to the capability record `key` at `expected_version`
@@ -244,24 +283,25 @@ pub async fn change_capability(
     change: serde_json::Value,
 ) -> Result<u64> {
     let operation = Uuid::new_v4();
-    let reply = client
-        .post(api(env, &format!("workspaces/{workspace}/capabilities")))
-        .bearer_auth(token)
-        .header("Idempotency-Key", operation.to_string())
-        .header("If-Match", format!("\"{expected_version}\""))
-        .json(&json!({
-            "operation": operation,
-            "key": key,
-            "expected_version": expected_version,
-            "change": change,
-        }))
-        .send()
-        .await?;
+    let reply = send(
+        client
+            .post(api(env, &format!("workspaces/{workspace}/capabilities")))
+            .bearer_auth(token)
+            .header("Idempotency-Key", operation.to_string())
+            .header("If-Match", format!("\"{expected_version}\""))
+            .json(&json!({
+                "operation": operation,
+                "key": key,
+                "expected_version": expected_version,
+                "change": change,
+            })),
+    )
+    .await?;
     if !reply.status().is_success() {
         return Err(problem(env, reply).await);
     }
     let value: serde_json::Value = reply.json().await?;
     value["value"]["version"]
         .as_u64()
-        .context("the capability change was not confirmed")
+        .context("ToolRelay did not confirm the change to this computer's device; try again")
 }

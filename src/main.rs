@@ -1,10 +1,13 @@
-//! `toolrelay`: sign in to ToolRelay and mount workspace drives on your own
-//! computer (ToolRelay decision 0035).
+//! `toolrelay`: sign in to ToolRelay, mount workspace drives on your own
+//! computer, send events from it (ToolRelay decision 0035) and export what is
+//! yours.
 
 mod api;
 mod auth;
 mod device;
 mod env;
+mod event;
+mod export;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod fake;
@@ -13,7 +16,7 @@ mod store;
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use uuid::Uuid;
 
@@ -21,7 +24,7 @@ use uuid::Uuid;
 #[command(
     name = "toolrelay",
     version,
-    about = "Sign in to ToolRelay and mount workspace drives on this computer."
+    about = "Sign in to ToolRelay, mount workspace drives on this computer and send events from it."
 )]
 struct Cli {
     /// The ToolRelay environment: production or preview.
@@ -44,6 +47,68 @@ enum Command {
     /// Workspace drives on this computer.
     #[command(subcommand)]
     Drive(Drive),
+    /// Events of this computer in a workspace.
+    #[command(subcommand)]
+    Event(EventCommand),
+    /// Take your data along: ZIP archives with your files as they are and
+    /// everything else as JSON Lines, downloaded to a folder. Run the same
+    /// command again to go on after a break.
+    Export {
+        #[command(subcommand)]
+        what: What,
+        /// Include files at well-known places for credentials, such as
+        /// .aws/credentials or .ssh/id_*, with the sign-ins in them.
+        #[arg(long, global = true)]
+        credential_files: bool,
+        /// Include the disks of computers you may export.
+        #[arg(long, global = true)]
+        computers: bool,
+        /// Start a new export although one of the same is there.
+        #[arg(long, global = true)]
+        again: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EventCommand {
+    /// Send an event; agents and apps that watch its topic get it. Prints the
+    /// event's ID. Exit code 75: the same command may work later; 65: the
+    /// event is not one ToolRelay takes.
+    Emit {
+        /// The workspace: its ID (one request less), or its name as `toolrelay
+        /// workspaces` lists it.
+        workspace: String,
+        /// What it is about, for example `build.done`; its type in the
+        /// workspace is `device.<topic>`.
+        topic: String,
+        /// Its data, a JSON object of at most 64 KiB; `{}` by default.
+        #[arg(long, conflicts_with = "data_file")]
+        data: Option<String>,
+        /// A file with its data; `-` reads the standard input.
+        #[arg(long)]
+        data_file: Option<PathBuf>,
+        /// Your own ID of the event: the same one again in the topic is the
+        /// same event and is written once. A new one by default.
+        #[arg(long)]
+        id: Option<String>,
+        /// Let every member of the workspace read it, not only you.
+        #[arg(long)]
+        shared: bool,
+        /// This computer's name if the event enrolls it as a device of the
+        /// workspace; its host name by default.
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum What {
+    /// Your profile, your personal workspaces, and what is yours in others.
+    Account { dir: PathBuf },
+    /// A workspace you own: its drive, settings and activity.
+    Workspace { workspace: String, dir: PathBuf },
+    /// A workspace's drive: files, links, past versions and history.
+    Drive { workspace: String, dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -85,26 +150,33 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-async fn workspace_id(
+/// The workspace `given` by ID or name, and what to call it to the person.
+async fn workspace(
     env: &env::Environment,
     client: &reqwest::Client,
     given: &str,
-) -> Result<Uuid> {
+) -> Result<(Uuid, String)> {
     if let Ok(id) = given.parse() {
-        return Ok(id);
+        return Ok((id, format!("workspace {id}")));
     }
     let token = auth::access_token(env, client).await?;
-    named(env, &api::workspaces(env, client, &token).await?, given)
+    let all = api::workspaces(env, client, &token).await?;
+    let found = named(env, &all, given)?;
+    Ok((found.id, format!("{:?}", printable(found.label()))))
 }
 
 /// The one workspace of `all` with the name `given`.
-fn named(env: &env::Environment, all: &[api::Workspace], given: &str) -> Result<Uuid> {
+fn named<'a>(
+    env: &env::Environment,
+    all: &'a [api::Workspace],
+    given: &str,
+) -> Result<&'a api::Workspace> {
     let found: Vec<_> = all
         .iter()
         .filter(|w| w.label().eq_ignore_ascii_case(given))
         .collect();
     match found.as_slice() {
-        [one] => Ok(one.id),
+        [one] => Ok(one),
         [] => bail!(
             "no workspace named {given:?}; `{}` lists them",
             env.command("workspaces")
@@ -122,7 +194,17 @@ fn line(workspace: &api::Workspace) -> String {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            event::exit_code(&e).into()
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let env = || env::by_name(&cli.env);
     let client = client()?;
@@ -130,9 +212,17 @@ async fn main() -> Result<()> {
         Command::Login => {
             let env = env()?;
             auth::login(&env, &client).await?;
-            device::revoke_all(&env, &client).await?;
-            device::forget_all(&env)?;
             eprintln!("Signed in to {}.", env.name);
+            let ended = device::revoke_all(&env, &client).await;
+            ended
+                .and_then(|()| device::forget_all(&env))
+                .with_context(|| {
+                    format!(
+                        "you are signed in, but this computer's earlier devices were not all \
+                     replaced; run `{}` again before you mount",
+                        env.login()
+                    )
+                })?;
         }
         Command::Logout => {
             auth::logout(&client).await?;
@@ -141,14 +231,28 @@ async fn main() -> Result<()> {
         Command::Workspaces => {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
-            for w in api::workspaces(&env, &client, &token).await? {
+            let all = api::workspaces(&env, &client, &token).await?;
+            if all.is_empty() {
+                eprintln!(
+                    "You have no workspaces yet. Create one at {}, then run this again.",
+                    env.origin
+                );
+            }
+            for w in all {
                 println!("{}", line(&w));
             }
         }
         Command::Devices => {
             let env = env()?;
             let token = auth::access_token(&env, &client).await?;
-            for d in api::devices(&env, &client, &token).await? {
+            let all = api::devices(&env, &client, &token).await?;
+            if all.is_empty() {
+                eprintln!(
+                    "You have no devices yet. `{}` makes this computer one.",
+                    env.command("drive mount <workspace> <empty folder>")
+                );
+            }
+            for d in all {
                 let workspace = d.workspace.name.unwrap_or(d.workspace.id.to_string());
                 let workspace = printable(&workspace);
                 let used = printable(d.last_used_at.as_deref().unwrap_or("never"));
@@ -167,11 +271,56 @@ async fn main() -> Result<()> {
             name,
         }) => {
             let env = env()?;
-            let id = workspace_id(&env, &client, &workspace).await?;
+            let (id, label) = self::workspace(&env, &client, &workspace)
+                .await
+                .context(mount::NOT_MOUNTED)?;
             let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
-            mount::mount(&env, &client, id, &dir, read_only, &name).await?;
+            mount::mount(&env, &client, id, &label, &dir, read_only, &name).await?;
         }
         Command::Drive(Drive::Unmount { dir }) => mount::unmount(&dir)?,
+        Command::Event(EventCommand::Emit {
+            workspace,
+            topic,
+            data,
+            data_file,
+            id,
+            shared,
+            name,
+        }) => {
+            let env = env()?;
+            let data = event::data(data, data_file.as_deref())?;
+            let event = event::Event::new(topic, data, id, shared)?;
+            let (workspace, _) = self::workspace(&env, &client, &workspace).await?;
+            let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
+            println!("{}", event.emit(&env, &client, workspace, &name).await?);
+        }
+        Command::Export {
+            what,
+            credential_files,
+            computers,
+            again,
+        } => {
+            let env = env()?;
+            let (scope, workspace, dir) = match what {
+                What::Account { dir } => ("account", None, dir),
+                What::Workspace { workspace, dir } => ("workspace", Some(workspace), dir),
+                What::Drive { workspace, dir } => ("drive", Some(workspace), dir),
+            };
+            if scope == "drive" && computers {
+                bail!("a drive has no computers; export the workspace");
+            }
+            let workspace = match workspace {
+                Some(given) => Some(self::workspace(&env, &client, &given).await?.0),
+                None => None,
+            };
+            let wanted = export::Wanted {
+                scope,
+                workspace,
+                computers,
+                credential_files,
+            };
+            export::run(&env, &client, &wanted, &dir, again).await?;
+        }
     }
     Ok(())
 }
@@ -224,7 +373,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.iter().map(|w| w.id).collect::<Vec<_>>(), [a, b, c, d]);
-        assert_eq!(named(&env, &all, "team").unwrap(), d);
+        assert_eq!(named(&env, &all, "team").unwrap().id, d);
         let several = named(&env, &all, "Notes").unwrap_err().to_string();
         assert!(
             several.contains(&format!("\n{b}  Notes\n{c}  notes")),

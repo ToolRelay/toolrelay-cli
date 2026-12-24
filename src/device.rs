@@ -1,8 +1,9 @@
 //! This computer as a device of a workspace (ToolRelay decision 0035).
 //!
-//! On the first mount of a workspace the command line makes an Ed25519 key,
-//! enrolls its public half as a device of the signed-in person and grants it
-//! the knowledge scope of the mount (read, or read and write). The key and the
+//! On the first mount of a workspace, or the first event sent to it, the
+//! command line makes an Ed25519 key, enrolls its public half as a device of
+//! the signed-in person and grants it the knowledge scope of the mount (read,
+//! or read and write) or the scope that sends events. The key and the
 //! device's records stay in `devices/<environment>/<workspace>.json`, readable
 //! only by you.
 //! A drive token is then asked for with a short-lived capability token of the
@@ -27,7 +28,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::{self, MountToken};
+use crate::api::{self, Later, MountToken};
 use crate::auth;
 use crate::env::Environment;
 use crate::store;
@@ -43,10 +44,39 @@ const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const ACCESS_TOKEN: &str = "urn:ietf:params:oauth:token-type:access_token";
 
 /// A grant of the device: its key and when it lapses (Unix seconds).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Grant {
     key: Uuid,
     expires_unix: u64,
+}
+
+/// What a device has to send events with: a grant for that alone and the last
+/// token of it.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Emitting {
+    identity: Uuid,
+    grant: Option<Grant>,
+    token: Option<String>,
+    expires_unix: u64,
+}
+
+impl Emitting {
+    pub fn token(&self) -> &str {
+        self.token.as_deref().unwrap_or_default()
+    }
+    /// Drops a refused token; the grant is looked at before the next one.
+    pub fn refused(&mut self) {
+        self.token = None;
+        if let Some(grant) = &mut self.grant {
+            grant.expires_unix = 0;
+        }
+    }
+    /// Whether `device` can use the token for the time a call takes.
+    pub fn usable(&self, device: &Device) -> bool {
+        self.token.is_some()
+            && self.identity == device.record.identity
+            && self.expires_unix > store::now() + 45
+    }
 }
 
 /// What a device's file holds.
@@ -60,6 +90,13 @@ struct Record {
     expires_unix: u64,
     read: Option<Grant>,
     write: Option<Grant>,
+}
+
+/// ToolRelay's answer with a device's token; `expires_in` is in seconds.
+#[derive(Deserialize)]
+struct CapabilityToken {
+    access_token: String,
+    expires_in: u64,
 }
 
 /// This computer's device in one workspace.
@@ -155,7 +192,10 @@ pub async fn revoke_all(env: &Environment, client: &reqwest::Client) -> Result<(
             }
         };
         if let Err(e) = revoked.await {
-            eprintln!("Could not revoke this computer's device in workspace {workspace}: {e:#}");
+            eprintln!(
+                "Could not revoke this computer's earlier device in workspace {workspace}: {e:#}. \
+                 It lapses within a day; to end it now, revoke it on the Console's Devices page."
+            );
         }
     }
     Ok(())
@@ -181,19 +221,35 @@ fn public_key(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
 }
 
+/// Taken by a process that reads, renews or enrolls this computer's devices,
+/// so two that start at once enroll one device. Free when it is dropped.
+fn lock(home: &Path) -> Result<std::fs::File> {
+    let path = home.join("devices.lock");
+    let taken = std::fs::create_dir_all(home)
+        .and_then(|()| std::fs::File::create(&path))
+        .and_then(|file| file.lock().map(|()| file));
+    taken.with_context(|| format!("could not lock {}", path.display()))
+}
+
+fn unreadable(path: &Path) -> String {
+    format!(
+        "{} is damaged; run `toolrelay login --env <environment>` to replace this computer's device",
+        path.display()
+    )
+}
+
 fn load(path: &Path) -> Result<Option<(SigningKey, Record)>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
     };
-    let record: Record =
-        serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    let record: Record = serde_json::from_slice(&bytes).with_context(|| unreadable(path))?;
     let seed: [u8; 32] = URL_SAFE_NO_PAD
         .decode(&record.key)
         .ok()
         .and_then(|b| b.try_into().ok())
-        .with_context(|| format!("the device key in {}", path.display()))?;
+        .with_context(|| unreadable(path))?;
     Ok(Some((SigningKey::from_bytes(&seed), record)))
 }
 
@@ -239,6 +295,22 @@ fn jws(key: &SigningKey, header: &serde_json::Value, claims: &serde_json::Value)
 }
 
 impl Device {
+    pub fn workspace(&self) -> Uuid {
+        self.workspace
+    }
+
+    /// The device of `workspace` as this computer has it, whatever has come of
+    /// it since.
+    pub fn held(env: &Environment, workspace: Uuid) -> Result<Option<Device>> {
+        let path = dir(&store::home()?, env).join(format!("{workspace}.json"));
+        Ok(load(&path)?.map(|(key, record)| Device {
+            workspace,
+            path,
+            key,
+            record,
+        }))
+    }
+
     /// The device of `workspace` on this computer, renewed when less than
     /// half its lease is left, or enrolled (as `name`) when the workspace has
     /// none of this computer's. `access` is the person's sign-in.
@@ -249,17 +321,13 @@ impl Device {
         workspace: Uuid,
         name: &str,
     ) -> Result<Device> {
-        let path = dir(&store::home()?, env).join(format!("{workspace}.json"));
-        if let Some((key, record)) = load(&path)? {
-            let mut device = Device {
-                workspace,
-                path: path.clone(),
-                key,
-                record,
-            };
-            if device.renew(env, client, access).await? {
-                return Ok(device);
-            }
+        let home = store::home()?;
+        let path = dir(&home, env).join(format!("{workspace}.json"));
+        let _lock = tokio::task::spawn_blocking(move || lock(&home)).await??;
+        if let Some(mut device) = Device::held(env, workspace)?
+            && device.renew(env, client, access).await?
+        {
+            return Ok(device);
         }
         let key = new_key();
         let identity = Uuid::new_v4();
@@ -279,7 +347,7 @@ impl Device {
             }),
         )
         .await
-        .context("enrolling this computer as a device of the workspace")?;
+        .context("could not enroll this computer as a device of the workspace")?;
         let record = Record {
             key: URL_SAFE_NO_PAD.encode(key.to_bytes()),
             identity,
@@ -342,7 +410,7 @@ impl Device {
                     json!({"action": "renew_identity", "expires_unix": expires_unix}),
                 )
                 .await
-                .context("renewing this computer's device")?;
+                .context("could not renew this computer's device")?;
                 self.record.expires_unix = expires_unix;
             }
         }
@@ -350,31 +418,29 @@ impl Device {
         Ok(true)
     }
 
-    /// A grant of the knowledge scope `write` (or read) for the device,
-    /// renewed in place to the device's deadline when less than half a day is
-    /// left, or made anew when the workspace refuses that. A person without
-    /// that access is denied.
+    /// The grant of `scope` for the device: the one `held`, renewed in place to
+    /// the device's deadline when less than half a day is left, or a new one
+    /// when there is none or the workspace refuses that. A person without that
+    /// access is denied.
     async fn grant(
         &mut self,
         env: &Environment,
         client: &reqwest::Client,
         access: &str,
-        write: bool,
-    ) -> Result<Uuid> {
+        held: Option<Grant>,
+        scope: serde_json::Value,
+    ) -> Result<Grant> {
         if self.record.expires_unix < store::now() + RENEW_BELOW
             && !self.renew(env, client, access).await?
         {
-            bail!("this computer's device is gone from the workspace");
+            bail!(
+                "the workspace no longer has this computer's device; the next try enrolls it again"
+            );
         }
-        let held = if write {
-            self.record.write.clone()
-        } else {
-            self.record.read.clone()
-        };
         if let Some(grant) = &held
             && grant.expires_unix >= store::now() + RENEW_BELOW
         {
-            return Ok(grant.key);
+            return Ok(grant.clone());
         }
         let expires_unix = self.record.expires_unix;
         let found = match &held {
@@ -413,11 +479,10 @@ impl Device {
             },
             _ => None,
         };
-        let grant = match kept {
-            Some(grant) => grant,
+        match kept {
+            Some(grant) => Ok(grant),
             None => {
                 let key = Uuid::new_v4();
-                let mode = if write { "write" } else { "read" };
                 api::change_capability(
                     env,
                     client,
@@ -428,22 +493,14 @@ impl Device {
                     json!({
                         "action": "grant",
                         "identity": self.record.identity,
-                        "scope": {"resource": "knowledge", "mode": mode},
+                        "scope": scope,
                         "expires_unix": expires_unix,
                     }),
                 )
                 .await?;
-                Grant { key, expires_unix }
+                Ok(Grant { key, expires_unix })
             }
-        };
-        let key = grant.key;
-        if write {
-            self.record.write = Some(grant);
-        } else {
-            self.record.read = Some(grant);
         }
-        save(&self.path, &self.record)?;
-        Ok(key)
     }
 
     /// A DPoP proof of the key for `method` `uri`, bound to `token` when one
@@ -471,13 +528,13 @@ impl Device {
 
     /// Sends a request `make` builds with a fresh proof, once more with the
     /// server's nonce when it asks for one (`DPoP-Nonce`).
-    async fn send(
+    pub async fn send(
         &self,
         uri: &str,
         token: Option<&str>,
         make: impl Fn(String) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        let reply = make(self.proof("POST", uri, token, None)).send().await?;
+        let reply = api::send(make(self.proof("POST", uri, token, None))).await?;
         let nonce = reply
             .headers()
             .get("dpop-nonce")
@@ -485,9 +542,7 @@ impl Device {
             .map(str::to_owned);
         match nonce {
             Some(nonce) if reply.status().is_client_error() => {
-                Ok(make(self.proof("POST", uri, token, Some(&nonce)))
-                    .send()
-                    .await?)
+                api::send(make(self.proof("POST", uri, token, Some(&nonce)))).await
             }
             _ => Ok(reply),
         }
@@ -501,7 +556,7 @@ impl Device {
         client: &reqwest::Client,
         access: &str,
         grant: Uuid,
-    ) -> Result<String> {
+    ) -> Result<CapabilityToken> {
         let resource = api::api(env, &format!("workspaces/{}", self.workspace));
         let uri = format!("{resource}/capability-token");
         let form = [
@@ -522,14 +577,44 @@ impl Device {
         if !status.is_success() {
             let error = value["error"].as_str().unwrap_or_default();
             if error == "invalid_grant" {
-                return Err(api::Denied("device_revoked".into()).into());
+                return Err(api::Denied(format!(
+                    "ToolRelay no longer accepts this computer's device or its access to the \
+                     workspace; if that stays so, run `{}`, which enrolls it again",
+                    env.login()
+                ))
+                .into());
             }
-            bail!("ToolRelay refused this computer's device a token ({status} {error})");
+            return Err(Later(format!(
+                "ToolRelay gave this computer's device no token ({}); try again in a minute",
+                api::status_line(status, error)
+            ))
+            .into());
         }
-        value["access_token"]
-            .as_str()
-            .map(str::to_owned)
-            .context("the device's capability token")
+        serde_json::from_value(value).context("could not read the token of this computer's device")
+    }
+
+    /// Makes `kept` hold a token to send events with, and the grant it is of.
+    pub async fn event_token(
+        &mut self,
+        env: &Environment,
+        client: &reqwest::Client,
+        access: &str,
+        kept: &mut Emitting,
+    ) -> Result<()> {
+        let identity = self.record.identity;
+        let held = kept.grant.take().filter(|_| kept.identity == identity);
+        let scope = json!({"resource": "events", "mode": "emit"});
+        let grant = self.grant(env, client, access, held, scope).await?;
+        let token = self
+            .capability_token(env, client, access, grant.key)
+            .await?;
+        *kept = Emitting {
+            identity,
+            grant: Some(grant),
+            token: Some(token.access_token),
+            expires_unix: store::now() + token.expires_in,
+        };
+        Ok(())
     }
 
     /// A drive token for this computer (`createDriveMountToken`), read and
@@ -541,8 +626,26 @@ impl Device {
         access: &str,
         write: bool,
     ) -> Result<MountToken> {
-        let grant = self.grant(env, client, access, write).await?;
-        let token = self.capability_token(env, client, access, grant).await?;
+        let (held, mode) = if write {
+            (self.record.write.clone(), "write")
+        } else {
+            (self.record.read.clone(), "read")
+        };
+        let scope = json!({"resource": "knowledge", "mode": mode});
+        let grant = self.grant(env, client, access, held.clone(), scope).await?;
+        let key = grant.key;
+        // Only a change is written: a new sign-in may have forgotten this
+        // device since, and its file must not come back.
+        if held.as_ref() != Some(&grant) {
+            if write {
+                self.record.write = Some(grant);
+            } else {
+                self.record.read = Some(grant);
+            }
+            save(&self.path, &self.record)?;
+        }
+        let token = self.capability_token(env, client, access, key).await?;
+        let token = token.access_token;
         let uri = api::api(
             env,
             &format!("workspaces/{}/drive/mount-token", self.workspace),
@@ -557,7 +660,7 @@ impl Device {
             })
             .await?;
         if reply.status() == reqwest::StatusCode::NOT_FOUND {
-            bail!("{} does not offer drive mounts yet", env.name);
+            bail!("ToolRelay {} does not offer drive mounts yet", env.name);
         }
         if !reply.status().is_success() {
             return Err(api::problem(env, reply).await);
