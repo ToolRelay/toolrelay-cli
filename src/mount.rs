@@ -680,7 +680,7 @@ mod tests {
                 (200, r#"{"value":{"version":1}}"#.into())
             } else if path.ends_with("/capability-token") {
                 if !active.is_empty() && body.contains(&*active) {
-                    (200, r#"{"access_token":"c"}"#.into())
+                    (200, r#"{"access_token":"c","expires_in":300}"#.into())
                 } else {
                     (400, r#"{"error":"invalid_grant"}"#.into())
                 }

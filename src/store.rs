@@ -1,6 +1,7 @@
 //! What the command line keeps on this computer, in its own directory:
 //! the sign-in (`credentials.json`, readable only by you), this computer's
-//! device in each workspace it mounts (`devices/`), and each mount's state.
+//! device in each workspace (`devices/`), its leave to send events there
+//! (`events/`), and each mount's state.
 
 use std::path::{Path, PathBuf};
 
@@ -82,8 +83,13 @@ pub fn forget_credentials() -> Result<()> {
 
 /// Unix seconds now.
 pub fn now() -> u64 {
+    now_ms() / 1_000
+}
+
+/// Unix milliseconds now.
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
 }
