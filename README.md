@@ -62,7 +62,15 @@ until it does, its commands say so and only `--env preview` works.
   reach only this workspace's drive in ToolRelay's storage (Amazon S3,
   Frankfurt): reading it, and adding new content when you may write. The
   command line renews both while the mount runs, so removing your access
-  takes effect within an hour at most.
+  takes effect within an hour at most. When it cannot renew them, for example
+  offline or signed out, programs can read and write the drive until the drive
+  token ends, 10 minutes at most; then every read and write is refused until a
+  renewal works. Changes already made are kept and sent then.
+- **One person:** a mount belongs to the person who started it. When another
+  person signs in on this computer, the mount sends its changes and unmounts.
+  Its state is kept per environment and person in `mounts/`, so changes that
+  could not be sent are only ever sent by the person who made them, when they
+  mount the workspace again.
 - The mount is served by `palimp-drived`. It reads and writes file content
   straight to storage and sends every change to ToolRelay's drive endpoint
   over TLS, which records it. It never reads AWS credentials of your own.

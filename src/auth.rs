@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use url::Url;
+use uuid::Uuid;
 
 use crate::env::{self, CALLBACK_PATH, CALLBACK_PORT, Environment};
 use crate::store::{self, Credentials};
@@ -178,6 +179,22 @@ async fn answer(mut socket: TcpStream, state: &str) -> Option<Result<String>> {
     );
     let _ = socket.write_all(reply.as_bytes()).await;
     result
+}
+
+/// Whose sign-in `access` is: the `sub` of its claims. ToolRelay checks the
+/// token; here it only tells one person from another.
+pub fn person(access: &str) -> Result<Uuid> {
+    #[derive(Deserialize)]
+    struct Claims {
+        sub: Uuid,
+    }
+    access
+        .split('.')
+        .nth(1)
+        .and_then(|claims| URL_SAFE_NO_PAD.decode(claims).ok())
+        .and_then(|claims| serde_json::from_slice::<Claims>(&claims).ok())
+        .map(|claims| claims.sub)
+        .context("the sign-in does not say whose it is")
 }
 
 /// A current access token for `env`: the saved one, refreshed when it has

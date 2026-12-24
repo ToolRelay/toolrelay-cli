@@ -1,4 +1,7 @@
-//! A small local ToolRelay for tests: one HTTP answer per connection.
+//! What tests stand on: a small local ToolRelay, one HTTP answer per
+//! connection, and a directory of their own for what the program keeps.
+
+use std::path::PathBuf;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -46,4 +49,30 @@ pub async fn serve(
         auth: origin,
         client_id: "cli",
     }
+}
+
+/// Runs the test named `test` again in a process of its own, whose
+/// `TOOLRELAY_HOME` is a new directory with `bin` first on its `PATH`. That
+/// process gets the directory; the calling one `None`, once the test passed.
+pub fn own_home(test: &str) -> Option<PathBuf> {
+    if std::env::var_os("TOOLRELAY_TEST_CHILD").is_some() {
+        return Some(crate::store::home().unwrap());
+    }
+    let home = std::env::temp_dir().join(format!("toolrelay-test-{}", uuid::Uuid::new_v4()));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env("TOOLRELAY_TEST_CHILD", "1")
+        .env("TOOLRELAY_HOME", &home)
+        .env("PATH", format!("{}:{path}", home.join("bin").display()))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let out = String::from_utf8_lossy(&run.stdout);
+    let err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && out.contains("1 passed"),
+        "{out}{err}"
+    );
+    None
 }

@@ -5,13 +5,16 @@
 //! runs the mount in the foreground until Ctrl-C. Content goes straight to
 //! and from storage; changes are committed through ToolRelay's drive endpoint.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::{self, MountToken, Storage};
+use crate::auth;
 use crate::device::Device;
 use crate::env::Environment;
 use crate::store;
@@ -144,39 +147,157 @@ spool_gib = 5
 async fn first_token(
     env: &Environment,
     client: &reqwest::Client,
+    access: &str,
     device: &mut Device,
     write: bool,
 ) -> Result<MountToken> {
     if write {
-        match device.mount_token(env, client, true).await {
+        match device.mount_token(env, client, access, true).await {
             Err(e) if api::denied(&e) => {}
             other => return other,
         }
     }
-    device.mount_token(env, client, false).await
+    device.mount_token(env, client, access, false).await
 }
 
-/// The mount's next drive token. A failed try drops `device`, so the next one
-/// opens it again: a new sign-in revokes and forgets the one the mount holds.
-async fn next_token(
-    env: &Environment,
-    client: &reqwest::Client,
-    workspace: Uuid,
-    name: &str,
-    device: &mut Option<Device>,
-    write: bool,
-) -> Result<MountToken> {
-    let mut current = match device.take() {
-        Some(device) => device,
-        None => Device::open(env, client, workspace, name).await?,
+/// Where a mount of `workspace` keeps its state: its unsent changes are only
+/// ever sent by the person who made them, to the environment they were made in.
+fn state_dir(home: &Path, env: &Environment, person: Uuid, name: &str) -> PathBuf {
+    home.join("mounts")
+        .join(env.name)
+        .join(person.to_string())
+        .join(name)
+}
+
+/// The paths in the drive of the changes in a mount's state that ToolRelay has
+/// not taken, read from `palimp-drived`'s journal. A line this program cannot
+/// read counts as one.
+fn unsent(state: &Path, name: &str) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Line {
+        Put {
+            seq: u64,
+            state: String,
+            path: String,
+        },
+        Gone {
+            seq: u64,
+        },
+    }
+    let log = state.join("drived").join(name).join("journal").join("log");
+    let text = match std::fs::read(&log) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", log.display())),
     };
-    let token = current.mount_token(env, client, write).await?;
-    *device = Some(current);
-    Ok(token)
+    let mut entries = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    // A crash can cut off the last line; it was not finished then.
+    for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')) {
+        match serde_json::from_str(line) {
+            Ok(Line::Put { seq, state, path }) if state != "answered" => {
+                entries.insert(seq, crate::printable(&path));
+            }
+            Ok(Line::Put { seq, .. } | Line::Gone { seq }) => {
+                entries.remove(&seq);
+            }
+            Err(_) => unreadable.push("(a change this version cannot read)".to_owned()),
+        }
+    }
+    Ok(entries.into_values().chain(unreadable).collect())
 }
 
-/// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C; `name`
-/// names this computer if the mount enrolls it as a device.
+/// Refuses to mount while the state folder of older versions, which all
+/// persons shared, holds unsent changes: nothing says whose they are.
+fn refuse_shared_state(home: &Path, state: &Path, name: &str) -> Result<()> {
+    let shared = home.join("mounts").join(name);
+    let mut changes = unsent(&shared, name)?;
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let more = changes.len().saturating_sub(20);
+    changes.truncate(20);
+    if more > 0 {
+        changes.push(format!("and {more} more"));
+    }
+    if let Some(parent) = state.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    bail!(
+        "nothing was mounted: an earlier version of this program left changes to this drive \
+         unsent, and does not say who made them:\n  {}\n\
+         If you made them, this makes them yours, and the next mount sends them:\n  \
+         mv '{}' '{}'\n\
+         If someone else did, they can do the same after signing in; to mount before that, \
+         move the folder aside.",
+        changes.join("\n  "),
+        shared.display(),
+        state.display()
+    )
+}
+
+/// Another person signed in while a mount runs.
+#[derive(Debug)]
+struct OtherPerson;
+
+impl std::fmt::Display for OtherPerson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another person has signed in on this computer")
+    }
+}
+
+impl std::error::Error for OtherPerson {}
+
+/// What renews a running mount's token and credentials.
+struct Renewal<'a> {
+    env: &'a Environment,
+    client: &'a reqwest::Client,
+    workspace: Uuid,
+    /// Who mounted the drive: only their sign-in renews it.
+    person: Uuid,
+    /// This computer's name if a device is enrolled anew.
+    name: &'a str,
+    write: bool,
+    device: Option<Device>,
+    token_file: PathBuf,
+    credentials_file: PathBuf,
+}
+
+impl Renewal<'_> {
+    /// Fetches and keeps the next drive token. A failed try drops the device,
+    /// so the next one opens it again: a new sign-in revokes and forgets the
+    /// one the mount holds. Another person's sign-in is [`OtherPerson`].
+    async fn next(&mut self) -> Result<MountToken> {
+        let access = auth::access_token(self.env, self.client).await?;
+        if auth::person(&access)? != self.person {
+            return Err(OtherPerson.into());
+        }
+        let mut device = match self.device.take() {
+            Some(device) => device,
+            None => Device::open(self.env, self.client, &access, self.workspace, self.name).await?,
+        };
+        let token = device
+            .mount_token(self.env, self.client, &access, self.write)
+            .await?;
+        self.keep(&token)?;
+        self.device = Some(device);
+        Ok(token)
+    }
+
+    /// Writes the files the daemon reads.
+    fn keep(&self, token: &MountToken) -> Result<()> {
+        // Credentials first: a new token never runs ahead of them.
+        if let Some(storage) = &token.storage {
+            store::write_private(&self.credentials_file, &credentials_json(storage))?;
+        }
+        store::write_private(&self.token_file, token.token.as_bytes())
+    }
+}
+
+/// Mounts `workspace` at `dir` and keeps it mounted until Ctrl-C or another
+/// person's sign-in; `name` names this computer if the mount enrolls it as a
+/// device.
 pub async fn mount(
     env: &Environment,
     client: &reqwest::Client,
@@ -190,21 +311,34 @@ pub async fn mount(
     if std::fs::read_dir(&dir)?.next().is_some() {
         bail!("{} is not empty; mount into an empty folder", dir.display());
     }
-    let mut device = Device::open(env, client, workspace, name).await?;
-    let device_name = name;
-    let name = format!("w-{}", &workspace.simple().to_string()[..12]);
-    let state = store::home()?.join("mounts").join(&name);
-    let token_file = state.join("token");
-    let token = first_token(env, client, &mut device, !read_only).await?;
-    let mut device = Some(device);
-    let write = token.write;
-    let credentials_file = state.join("storage.json");
+    let access = auth::access_token(env, client).await?;
+    let person = auth::person(&access)?;
+    let mount_name = format!("w-{}", &workspace.simple().to_string()[..12]);
+    let home = store::home()?;
+    let state = state_dir(&home, env, person, &mount_name);
+    refuse_shared_state(&home, &state, &mount_name)?;
+    let mut device = Device::open(env, client, &access, workspace, name).await?;
+    let token = first_token(env, client, &access, &mut device, !read_only).await?;
+    let mut renewal = Renewal {
+        env,
+        client,
+        workspace,
+        person,
+        name,
+        write: token.write,
+        device: Some(device),
+        token_file: state.join("token"),
+        credentials_file: state.join("storage.json"),
+    };
     let config_file = state.join("drived.toml");
-    let text = config(&state, &name, &token, &token_file, &credentials_file)?;
-    store::write_private(&token_file, token.token.as_bytes())?;
-    if let Some(storage) = &token.storage {
-        store::write_private(&credentials_file, &credentials_json(storage))?;
-    }
+    let text = config(
+        &state,
+        &mount_name,
+        &token,
+        &renewal.token_file,
+        &renewal.credentials_file,
+    )?;
+    renewal.keep(&token)?;
     store::write_private(&config_file, text.as_bytes())?;
     let transport = if cfg!(target_os = "linux") {
         "mount"
@@ -214,19 +348,24 @@ pub async fn mount(
     eprintln!(
         "Mounting workspace {workspace} at {} ({}). Press Ctrl-C to unmount.",
         dir.display(),
-        if write { "read and write" } else { "read only" }
+        if token.write {
+            "read and write"
+        } else {
+            "read only"
+        }
     );
     let mut child = tokio::process::Command::new(drived()?)
         .arg(transport)
         .arg("--config")
         .arg(&config_file)
         .arg("--name")
-        .arg(&name)
+        .arg(&mount_name)
         .arg("--mountpoint")
         .arg(&dir)
         .kill_on_drop(false)
         .spawn()
         .context("starting palimp-drived; reinstall the command line if it is missing")?;
+    let mut lapses_at = token.expires_at;
     let mut expires_at = expiry(&token);
     loop {
         let wait = renew_in(expires_at, store::now());
@@ -238,33 +377,67 @@ pub async fn mount(
             }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("Unmounting; unsent changes are sent first.");
-                stop(&mut child).await;
-                let status = child.wait().await?;
-                if !status.success() {
-                    eprintln!("palimp-drived ended with {status}");
-                }
-                return Ok(());
+                return end(&mut child, &state, &mount_name).await;
             }
             () = tokio::time::sleep(wait) => {
-                match next_token(env, client, workspace, device_name, &mut device, write).await {
+                match renewal.next().await {
                     Ok(next) => {
-                        // Credentials first: a new token never runs ahead of them.
-                        if let Some(storage) = &next.storage {
-                            store::write_private(&credentials_file, &credentials_json(storage))?;
-                        }
-                        store::write_private(&token_file, next.token.as_bytes())?;
+                        lapses_at = next.expires_at;
                         expires_at = expiry(&next);
                     }
+                    Err(e) if e.is::<OtherPerson>() => {
+                        eprintln!(
+                            "Another person has signed in on this computer. Unmounting your \
+                             drive; unsent changes are sent first, as yours."
+                        );
+                        end(&mut child, &state, &mount_name).await?;
+                        bail!("the drive was unmounted: {e}; sign in again to mount it");
+                    }
                     Err(e) => {
-                        // Offline, signed out or signed in anew: the mount keeps working
-                        // from its journal and catches up when a token can be fetched again.
-                        eprintln!("Could not renew the drive token: {e:#}. Trying again.");
+                        eprintln!(
+                            "Could not renew the drive token: {e:#}. {}",
+                            lapse(lapses_at, store::now())
+                        );
                         expires_at = store::now() + RENEW_BEFORE + RETRY.as_secs();
                     }
                 }
             }
         }
     }
+}
+
+/// What a failed renewal means while the current token lasts until
+/// `lapses_at`: the daemon refuses every operation without a valid one.
+fn lapse(lapses_at: u64, now: u64) -> String {
+    let left = lapses_at.saturating_sub(now);
+    if left > 0 {
+        format!(
+            "Trying again. If that keeps failing, programs cannot read or write the drive \
+             after {left} seconds, until it works again."
+        )
+    } else {
+        "Trying again. Until that works, programs cannot read or write the drive; \
+         changes already made are kept and sent then."
+            .to_owned()
+    }
+}
+
+/// Stops the daemon, which sends what it can and unmounts, and says what it
+/// could not send.
+async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Result<()> {
+    stop(child).await;
+    let status = child.wait().await?;
+    if !status.success() {
+        eprintln!("palimp-drived ended with {status}");
+    }
+    let left = unsent(state, name)?.len();
+    if left > 0 {
+        eprintln!(
+            "Changes that could not be sent: {left}. They are kept on this computer and sent when \
+             you, signed in as the same person, mount this workspace again."
+        );
+    }
+    Ok(())
 }
 
 /// Asks the daemon to stop as SIGTERM does: it drains its journal (up to 30 s)
@@ -314,6 +487,9 @@ pub fn unmount(dir: &Path) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::*;
 
@@ -384,25 +560,21 @@ mod tests {
         assert_eq!(renew_in(1_000, 2_000), Duration::ZERO);
     }
 
-    /// Runs itself again in a process of its own, whose `TOOLRELAY_HOME` is a
-    /// new directory.
-    #[tokio::test]
-    async fn a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in() {
-        let test = "mount::tests::a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in";
-        if std::env::var_os("TOOLRELAY_TEST_CHILD").is_none() {
-            let home = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test, "--exact"])
-                .env("TOOLRELAY_TEST_CHILD", "1")
-                .env("TOOLRELAY_HOME", &home)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&home);
-            let out = String::from_utf8_lossy(&run.stdout);
-            assert!(run.status.success() && out.contains("1 passed"), "{out}");
-            return;
-        }
-        // The one identity the workspace holds as active.
+    /// A sign-in of `person`, as `toolrelay login` keeps it.
+    fn sign_in(env: &Environment, person: u128) {
+        let claims = serde_json::json!({"sub": Uuid::from_u128(person)}).to_string();
+        store::save_credentials(&store::Credentials {
+            env: env.name.into(),
+            access_token: format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims)),
+            refresh_token: None,
+            expires_at: store::now() + 3_600,
+        })
+        .unwrap();
+    }
+
+    /// A server that gives drive tokens to the one device in the returned
+    /// cell, the last one enrolled; each token is due for renewal in a second.
+    async fn server() -> (Environment, Arc<Mutex<String>>) {
         let active = Arc::new(Mutex::new(String::new()));
         let held = active.clone();
         let env = crate::fake::serve(move |head, body| {
@@ -422,34 +594,130 @@ mod tests {
                 }
             } else {
                 assert!(path.ends_with("/drive/mount-token"), "{path}");
+                let expires_at = store::now() + RENEW_BEFORE + 1;
                 let token = serde_json::json!({
-                    "token": "t", "expires_at": 1, "drive": Uuid::nil(), "write": true,
-                    "endpoint": "https://drive", "storage": null,
+                    "token": format!("of {active}"), "expires_at": expires_at,
+                    "drive": Uuid::nil(), "write": true, "endpoint": "https://drive",
+                    "storage": {
+                        "bucket": "b", "region": "r", "root": "data", "access_key_id": "k",
+                        "secret_access_key": "s", "session_token": "t", "expires_at": expires_at,
+                    },
                 });
                 (200, token.to_string())
             }
         })
         .await;
-        store::save_credentials(&store::Credentials {
-            env: env.name.into(),
-            access_token: "a".into(),
-            refresh_token: None,
-            expires_at: store::now() + 3_600,
-        })
-        .unwrap();
-        let client = reqwest::Client::new();
-        let mut device = None;
-        let mut next = async || {
-            next_token(&env, &client, Uuid::from_u128(7), "me", &mut device, true)
-                .await
-                .is_ok()
+        (env, active)
+    }
+
+    #[tokio::test]
+    async fn a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in() {
+        let test = "mount::tests::a_running_mount_goes_on_with_a_new_device_after_a_new_sign_in";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
         };
-        assert!(next().await);
+        let (env, active) = server().await;
+        let client = reqwest::Client::new();
+        let mut renewal = Renewal {
+            env: &env,
+            client: &client,
+            workspace: Uuid::from_u128(7),
+            person: Uuid::from_u128(1),
+            name: "me",
+            write: true,
+            device: None,
+            token_file: home.join("token"),
+            credentials_file: home.join("storage.json"),
+        };
+        sign_in(&env, 1);
+        assert!(renewal.next().await.is_ok());
         // What `toolrelay login` does to this computer's devices.
         active.lock().unwrap().clear();
         crate::device::forget_all(&env).unwrap();
-        assert!(!next().await);
-        assert!(next().await);
-        assert!(next().await);
+        assert!(renewal.next().await.is_err());
+        assert!(renewal.next().await.is_ok());
+        assert!(renewal.next().await.is_ok());
+    }
+
+    /// A shell script stands in for `palimp-drived`; nothing is mounted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_persons_sign_in_ends_the_mount_and_never_gives_it_a_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let test =
+            "mount::tests::another_persons_sign_in_ends_the_mount_and_never_gives_it_a_token";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
+        };
+        let daemon = home.join("bin").join("palimp-drived");
+        let script = "#!/bin/sh
+trap 'touch \"$TOOLRELAY_HOME/stopped\"; exit 0' TERM
+touch \"$TOOLRELAY_HOME/started\"
+for i in $(seq 300); do sleep 0.1; done
+exit 1
+";
+        store::write_private(&daemon, script.as_bytes()).unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (env, active) = server().await;
+        let client = reqwest::Client::new();
+        sign_in(&env, 1);
+        let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));
+        let run = mount(&env, &client, workspace, &dir, false, "me");
+        let mut first = String::new();
+        let (ended, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), run), async {
+            while !home.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            first.clone_from(&active.lock().unwrap());
+            sign_in(&env, 2);
+            crate::device::forget_all(&env).unwrap();
+        });
+        let error = ended.unwrap().unwrap_err().to_string();
+        assert!(error.contains("another person has signed in"), "{error}");
+        assert!(home.join("stopped").exists());
+        assert_eq!(
+            *active.lock().unwrap(),
+            first,
+            "no device of the other person"
+        );
+        let state = state_dir(&home, &env, Uuid::from_u128(1), "w-000000000000");
+        let token = std::fs::read_to_string(state.join("token")).unwrap();
+        assert_eq!(token, format!("of {first}"));
+    }
+
+    #[test]
+    fn unsent_changes_belong_to_one_person_in_one_environment() {
+        let env = crate::env::by_name("preview").unwrap();
+        let other = Environment {
+            name: "production",
+            ..env.clone()
+        };
+        let at = |env, person| state_dir(Path::new("/h"), env, Uuid::from_u128(person), "w-1");
+        assert_eq!(at(&env, 1), at(&env, 1));
+        assert_ne!(at(&env, 1), at(&env, 2));
+        assert_ne!(at(&env, 1), at(&other, 1));
+    }
+
+    #[test]
+    fn unsent_changes_of_an_older_version_are_named_and_not_taken_over() {
+        let home = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
+        let log = home.join("mounts/w-1/drived/w-1/journal/log");
+        let state = home.join("mounts/preview/p/w-1");
+        let sent = r#"{"t":"put","seq":1,"state":"unsent","path":"/sent.md","ops":[]}
+{"t":"put","seq":2,"state":"answered","path":"/answered.md"}
+{"t":"gone","seq":1}
+"#;
+        refuse_shared_state(&home, &state, "w-1").unwrap();
+        store::write_private(&log, sent.as_bytes()).unwrap();
+        refuse_shared_state(&home, &state, "w-1").unwrap();
+        let more = r#"{"t":"put","seq":3,"state":"unsent","path":"/waits.md"}
+{"t":"put","seq":4,"state":"parked","path":"/refused.md"}
+{"t":"put","seq":5,"state":"uns"#;
+        store::write_private(&log, format!("{sent}{more}").as_bytes()).unwrap();
+        let error = refuse_shared_state(&home, &state, "w-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("\n  /waits.md\n  /refused.md\n"), "{error}");
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }
