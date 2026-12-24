@@ -1,11 +1,13 @@
 //! `toolrelay`: sign in to ToolRelay, mount workspace drives on your own
-//! computer and send events from it (ToolRelay decision 0035).
+//! computer, send events from it (ToolRelay decision 0035) and export what is
+//! yours.
 
 mod api;
 mod auth;
 mod device;
 mod env;
 mod event;
+mod export;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod fake;
@@ -48,6 +50,23 @@ enum Command {
     /// Events of this computer in a workspace.
     #[command(subcommand)]
     Event(EventCommand),
+    /// Take your data along: ZIP archives with your files as they are and
+    /// everything else as JSON Lines, downloaded to a folder. Run the same
+    /// command again to go on after a break.
+    Export {
+        #[command(subcommand)]
+        what: What,
+        /// Include files at well-known places for credentials, such as
+        /// .aws/credentials or .ssh/id_*, with the sign-ins in them.
+        #[arg(long, global = true)]
+        credential_files: bool,
+        /// Include the disks of computers you may export.
+        #[arg(long, global = true)]
+        computers: bool,
+        /// Start a new export although one of the same is there.
+        #[arg(long, global = true)]
+        again: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -80,6 +99,16 @@ enum EventCommand {
         #[arg(long)]
         name: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum What {
+    /// Your profile, your personal workspaces, and what is yours in others.
+    Account { dir: PathBuf },
+    /// A workspace you own: its drive, settings and activity.
+    Workspace { workspace: String, dir: PathBuf },
+    /// A workspace's drive: files, links, past versions and history.
+    Drive { workspace: String, dir: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -264,6 +293,33 @@ async fn run() -> Result<()> {
             let (workspace, _) = self::workspace(&env, &client, &workspace).await?;
             let name = name.map_or_else(device::host_name, |n| device::machine_name(&n));
             println!("{}", event.emit(&env, &client, workspace, &name).await?);
+        }
+        Command::Export {
+            what,
+            credential_files,
+            computers,
+            again,
+        } => {
+            let env = env()?;
+            let (scope, workspace, dir) = match what {
+                What::Account { dir } => ("account", None, dir),
+                What::Workspace { workspace, dir } => ("workspace", Some(workspace), dir),
+                What::Drive { workspace, dir } => ("drive", Some(workspace), dir),
+            };
+            if scope == "drive" && computers {
+                bail!("a drive has no computers; export the workspace");
+            }
+            let workspace = match workspace {
+                Some(given) => Some(self::workspace(&env, &client, &given).await?.0),
+                None => None,
+            };
+            let wanted = export::Wanted {
+                scope,
+                workspace,
+                computers,
+                credential_files,
+            };
+            export::run(&env, &client, &wanted, &dir, again).await?;
         }
     }
     Ok(())
