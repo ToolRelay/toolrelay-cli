@@ -1,9 +1,8 @@
 name: ci
 
+# Pull requests only: a push to main is a merged one, already checked.
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
