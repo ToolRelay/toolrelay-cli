@@ -5,8 +5,8 @@ name: release
 # tag and the GitHub Release; each system's archive is then built and attached:
 # `toolrelay` and the `palimp-drived` of the version in PALIMP_VERSION, which
 # this repository reads from ToolRelay's private release-artifacts bucket
-# through an OIDC role only its main branch can assume (decision 0035). No
-# secret is stored here.
+# through an OIDC role only its main branch can assume (decision 0035) and
+# checks against PALIMP_SHA256. No secret is stored here.
 on:
   push:
     branches: [main]
@@ -35,6 +35,14 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
+      # Before anything is published: a missing hash would leave a release without archives.
+      - name: Check that palimp-drived is pinned for every system
+        run: |
+          palimp=$(tr -d ' \n' < PALIMP_VERSION)
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            file="palimp-drived/v$palimp/$target/palimp-drived"
+            grep -qE "^[0-9a-f]{64}  $file\$" PALIMP_SHA256 || { echo "PALIMP_SHA256 has no $file" >&2; exit 1; }
+          done
       - id: semantic
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -88,10 +96,11 @@ jobs:
           palimp=$(tr -d ' \n' < PALIMP_VERSION)
           name="toolrelay-$VERSION-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          src="s3://$BUCKET/palimp-drived/v$palimp/${{ matrix.target }}"
-          aws s3 cp --only-show-errors "$src/palimp-drived" "dist/$name/palimp-drived"
-          aws s3 cp --only-show-errors "$src/palimp-drived.sha256" dist/palimp-drived.sha256
-          expected=$(cut -d' ' -f1 dist/palimp-drived.sha256)
+          file="palimp-drived/v$palimp/${{ matrix.target }}/palimp-drived"
+          aws s3 cp --only-show-errors "s3://$BUCKET/$file" "dist/$name/palimp-drived"
+          # The bucket is not asked what the file should be: PALIMP_SHA256 says it.
+          expected=$(awk -v file="$file" '$2 == file { print $1 }' PALIMP_SHA256)
+          [ -n "$expected" ] || { echo "PALIMP_SHA256 has no $file" >&2; exit 1; }
           if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
           actual=$($sum "dist/$name/palimp-drived" | cut -d' ' -f1)
           [ "$expected" = "$actual" ] || { echo "palimp-drived checksum differs" >&2; exit 1; }

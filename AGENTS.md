@@ -9,4 +9,5 @@ served by `palimp-drived`. Org rules:
   and `sh -n install.sh`.
 - Every push to `main` runs semantic-release: a `feat`, `fix`, `perf`,
   `revert` or breaking commit cuts a patch release.
-  Releases bundle the `palimp-drived` of the version in `PALIMP_VERSION`.
+  Releases bundle the `palimp-drived` of the version in `PALIMP_VERSION`,
+  checked against `PALIMP_SHA256`; change both together.

@@ -109,4 +109,15 @@ until it does, its commands say so and only `--env preview` works.
 cargo build --release
 ```
 
-Releases bundle the `palimp-drived` build of the version in `PALIMP_VERSION`.
+Releases bundle the `palimp-drived` build of the version in `PALIMP_VERSION`,
+and stop if it is not the file that `PALIMP_SHA256` names for that version
+and system.
+Change both files together. Take the hashes from the archives of Palimp's
+GitHub release, which hold the same builds, not from the artifacts bucket:
+
+```sh
+version=$(cat PALIMP_VERSION); cd "$(mktemp -d)"
+gh release download "v$version" --repo ToolRelay/palimp --pattern '*.tar.gz'
+for archive in *.tar.gz; do tar -xzf "$archive"; done
+sha256sum palimp-*/palimp-drived
+```
