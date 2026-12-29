@@ -552,7 +552,13 @@ pub async fn mount(
             "read only"
         }
     );
-    let mut child = tokio::process::Command::new(drived()?)
+    let mut daemon = tokio::process::Command::new(drived()?);
+    // Its own process group: a Ctrl-C reaches it once, from `end`. A second
+    // signal ends its wait for the unmount. Closing the terminal leaves it
+    // running, until `toolrelay drive unmount`.
+    #[cfg(unix)]
+    daemon.process_group(0);
+    let mut child = daemon
         .arg(transport)
         .arg("--config")
         .arg(&config_file)
@@ -655,10 +661,16 @@ fn lapse(opens_until: u64, now: u64) -> String {
 }
 
 /// Stops the daemon, which sends what it can and unmounts, and says what it
-/// could not send.
+/// could not send. Each further Ctrl-C tells the daemon again, which ends its
+/// wait for an unmount that hangs.
 async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Result<()> {
-    stop(child).await;
-    let status = child.wait().await?;
+    let status = loop {
+        stop(child).await;
+        tokio::select! {
+            status = child.wait() => break status?,
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    };
     if !status.success() {
         eprintln!("palimp-drived ended with {status}");
     }
