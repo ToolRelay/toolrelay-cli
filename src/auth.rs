@@ -118,7 +118,7 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
         && let Err(e) = revoke(client, &replaced).await
     {
         eprintln!(
-            "Could not end your earlier sign-in to {}: {e:#}. It ends by itself within a day.",
+            "Could not end your earlier sign-in to {}: {e:#}. It ends by itself within 30 days.",
             crate::printable(&replaced.env)
         );
     }
@@ -304,7 +304,7 @@ pub async fn logout(client: &reqwest::Client) -> Result<()> {
     store::forget_credentials()?;
     revoked.context(
         "signed out on this computer, but ToolRelay could not end the session, \
-         which ends by itself within a day",
+         which ends by itself within 30 days",
     )
 }
 
