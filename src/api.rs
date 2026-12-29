@@ -140,9 +140,13 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
             env.login()
         ),
         403 => Denied {
-            text: format!(
-                "you don't have access to that ({line}); ask an owner of the workspace for it"
-            ),
+            text: if code == "policies_not_acknowledged" {
+                format!("accept ToolRelay's terms first: sign in at {}", env.origin)
+            } else {
+                format!(
+                    "you don't have access to that ({line}); ask an owner of the workspace for it"
+                )
+            },
             code,
         }
         .into(),
