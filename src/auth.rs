@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
@@ -103,6 +103,7 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
             env.login()
         )
     })?;
+    let lock = store::lock_credentials().await?;
     // Read before it is replaced; an unreadable one cannot be revoked.
     let replaced = store::load_credentials().ok().flatten();
     let credentials = Credentials {
@@ -112,6 +113,7 @@ pub async fn login(env: &Environment, client: &reqwest::Client) -> Result<Creden
         expires_at: store::now() + reply.expires_in,
     };
     store::save_credentials(&credentials)?;
+    drop(lock);
     if let Some(replaced) = replaced
         && let Err(e) = revoke(client, &replaced).await
     {
@@ -211,26 +213,45 @@ pub fn person(access: &str) -> Result<Uuid> {
         .context("your saved sign-in does not say whose it is; run `toolrelay login --env <environment>`")
 }
 
+/// Nothing but a new sign-in on this computer helps.
+#[derive(Debug)]
+pub struct SignInNeeded(String);
+
+impl std::fmt::Display for SignInNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignInNeeded {}
+
+/// The sign-in to `env` has ended.
+fn expired(env: &Environment) -> anyhow::Error {
+    SignInNeeded(format!("your sign-in has expired; run `{}`", env.login())).into()
+}
+
 /// A current access token for `env`: the saved one, refreshed when it has
 /// less than a minute left.
 pub async fn access_token(env: &Environment, client: &reqwest::Client) -> Result<String> {
+    let _lock = store::lock_credentials().await?;
     let Some(mut credentials) = store::load_credentials()? else {
-        bail!("not signed in; run `{}`", env.login());
+        return Err(SignInNeeded(format!("not signed in; run `{}`", env.login())).into());
     };
     if credentials.env != env.name {
-        bail!(
+        return Err(SignInNeeded(format!(
             "you are signed in to {}, not {}; run `{}`, or add `--env {}` to the command",
             credentials.env,
             env.name,
             env.login(),
             credentials.env
-        );
+        ))
+        .into());
     }
     if credentials.expires_at > store::now() + 60 {
         return Ok(credentials.access_token);
     }
     let Some(refresh) = credentials.refresh_token.clone() else {
-        bail!("your sign-in has expired; run `{}`", env.login());
+        return Err(expired(env));
     };
     let reply = renew(env, client, &refresh).await?;
     credentials.access_token = reply.access_token;
@@ -255,24 +276,26 @@ async fn renew(env: &Environment, client: &reqwest::Client, refresh: &str) -> Re
         .send()
         .await
         .context("could not reach the sign-in service; check your connection")?;
-    let status = reply.status();
+    let (status, after) = (reply.status(), api::retry_after(&reply));
     if status.is_success() {
         return Ok(reply.json().await?);
     }
     let value: serde_json::Value = reply.json().await.unwrap_or_default();
     let error = value["error"].as_str().unwrap_or_default();
     if error == "invalid_grant" {
-        bail!("your sign-in has expired; run `{}`", env.login());
+        return Err(expired(env));
     }
-    bail!(
+    let text = format!(
         "the sign-in service could not renew your sign-in ({}); you are still signed in, try again in a minute",
         api::status_line(status, error)
-    )
+    );
+    Err(api::Later(text, after).into())
 }
 
 /// Signs out: forgets the session here and revokes it. A session that could
 /// not be revoked is forgotten too, and the error says that it still runs.
 pub async fn logout(client: &reqwest::Client) -> Result<()> {
+    let _lock = store::lock_credentials().await?;
     let revoked = match store::load_credentials() {
         Ok(Some(credentials)) => revoke(client, &credentials).await,
         Ok(None) => Ok(()),
@@ -339,6 +362,39 @@ mod tests {
             let got = got.map_err(|e| e.to_string());
             assert_eq!(got.as_deref().map_err(String::as_str), expected);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewal_under_way_does_not_undo_a_sign_out() {
+        let test = "auth::tests::a_renewal_under_way_does_not_undo_a_sign_out";
+        if crate::fake::own_home(test).is_none() {
+            return;
+        }
+        let (tell, mut signed_out) = tokio::sync::mpsc::unbounded_channel();
+        let mut env = crate::fake::serve(move |_, _| {
+            // The sign-out begins while the renewal waits for this answer.
+            tell.send(tokio::spawn(async {
+                logout(&reqwest::Client::new()).await
+            }))
+            .unwrap();
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(300)));
+            (200, r#"{"access_token":"new","expires_in":600}"#.into())
+        })
+        .await;
+        // No environment has this name, so the sign-out reaches no server.
+        env.name = "test";
+        store::save_credentials(&Credentials {
+            env: env.name.into(),
+            access_token: "old".into(),
+            refresh_token: Some("r".into()),
+            expires_at: 0,
+        })
+        .unwrap();
+        let access = access_token(&env, &reqwest::Client::new()).await.unwrap();
+        assert_eq!(access, "new");
+        let ended = signed_out.recv().await.unwrap().await.unwrap();
+        assert!(ended.is_err(), "nothing to revoke it at");
+        assert!(store::load_credentials().unwrap().is_none());
     }
 
     #[tokio::test]

@@ -141,7 +141,7 @@ impl Event {
                 Err(e) if e.downcast_ref::<Unanswered>().is_some() => match waits.next() {
                     Some(wait) => tokio::time::sleep(*wait).await,
                     None => {
-                        return Err(e.context(Later(format!(
+                        return Err(e.context(Later::new(format!(
                             "ToolRelay did not confirm the event; it may be written. Run the \
                              command again with `--id {}` and it is written once",
                             self.id
@@ -224,10 +224,13 @@ impl Event {
                 .as_str()
                 .map(crate::printable)
                 .context(Unanswered),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(api::Denied(format!(
-                "ToolRelay does not take events from this computer ({line}); check that you are \
-                 still a member of the workspace"
-            ))
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(api::Denied {
+                text: format!(
+                    "ToolRelay does not take events from this computer ({line}); check that you \
+                     are still a member of the workspace"
+                ),
+                code: code.to_owned(),
+            }
             .into()),
             StatusCode::NOT_FOUND => bail!(
                 "ToolRelay {} has no such workspace or takes no events from computers yet ({line})",
@@ -239,13 +242,12 @@ impl Event {
                     .into(),
             )
             .into()),
-            StatusCode::TOO_MANY_REQUESTS if code == "event_quota" => Err(Later(
+            StatusCode::TOO_MANY_REQUESTS if code == "event_quota" => Err(Later::new(
                 "the event was not written: the plan's events of today are used up, or this \
-                 computer sent half of them. They start again at midnight UTC"
-                    .into(),
+                 computer sent half of them. They start again at midnight UTC",
             )
             .into()),
-            StatusCode::TOO_MANY_REQUESTS => Err(Later(format!(
+            StatusCode::TOO_MANY_REQUESTS => Err(Later::new(format!(
                 "the event was not written: your computers send more than one event a second \
                  ({line}); try again in a minute"
             ))

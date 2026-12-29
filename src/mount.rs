@@ -6,14 +6,15 @@
 //! and from storage; changes are committed through ToolRelay's drive endpoint.
 
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::api::{self, MountToken, Storage};
+use crate::api::{self, Later, MountToken, Storage};
 use crate::auth;
 use crate::device::Device;
 use crate::env::Environment;
@@ -21,17 +22,82 @@ use crate::store;
 
 /// A new token is fetched this long before the current one expires.
 const RENEW_BEFORE: u64 = 240;
-/// After a failed renewal, try again after this long.
-const RETRY: Duration = Duration::from_secs(20);
+/// The wait after a first failed renewal, doubled after each further one up to
+/// [`RETRY_MAX`].
+const RETRY: u64 = 5;
+const RETRY_MAX: u64 = 300;
+/// The clock is looked at this often: a timer stands still while the computer
+/// sleeps, but the token expires all the same.
+const LOOK_EVERY: u64 = 5;
+/// The computer slept when two looks are further apart than this.
+const SLEPT: u64 = 15;
+/// How long after its end a drive token still opens the files on this computer
+/// (ToolRelay decision 0035).
+const OFFLINE_GRACE: u64 = 86_400;
 
 pub const NOT_MOUNTED: &str = "nothing was mounted";
 const UNSENT: &str = "Changes that were not sent yet are kept on this computer; \
                       mount the workspace again to send them.";
 
-/// How long to wait before renewing a token or credentials that expire at
-/// `expires_at`, at `now` (Unix seconds).
-fn renew_in(expires_at: u64, now: u64) -> Duration {
-    Duration::from_secs(expires_at.saturating_sub(now + RENEW_BEFORE))
+/// When a running mount renews its token. Times are Unix seconds.
+struct Schedule {
+    /// `None`: not before the saved sign-in changes.
+    at: Option<u64>,
+    /// Whether the last renewal failed.
+    failed: bool,
+    /// The wait after the next failure.
+    retry: u64,
+    /// When the clock was last looked at.
+    looked: u64,
+    /// When the saved sign-in was last written.
+    signed_in: Option<SystemTime>,
+}
+
+impl Schedule {
+    /// Renews what expires at `expires_at`.
+    fn new(expires_at: u64, now: u64) -> Schedule {
+        Schedule {
+            at: Some(
+                expires_at
+                    .saturating_sub(RENEW_BEFORE)
+                    .max(now + LOOK_EVERY),
+            ),
+            failed: false,
+            retry: RETRY,
+            looked: now,
+            signed_in: store::signed_in_at(),
+        }
+    }
+
+    /// Whether to renew at `now`: it is time, or something has changed since
+    /// a failure: the computer woke up, or somebody signed in.
+    fn due(&mut self, now: u64, signed_in: Option<SystemTime>) -> bool {
+        let slept = now.saturating_sub(self.looked) > SLEPT;
+        let new_sign_in = self.signed_in != signed_in;
+        (self.looked, self.signed_in) = (now, signed_in);
+        if slept {
+            self.retry = RETRY;
+        }
+        let changed = new_sign_in || (slept && self.at.is_some());
+        (self.failed && changed) || self.at.is_some_and(|at| now >= at)
+    }
+
+    /// The renewal failed: tries again after `asked` seconds, when ToolRelay
+    /// gave them, or after a wait that grows, `percent` of it.
+    fn failed(&mut self, now: u64, asked: Option<u64>, percent: u64) {
+        let wait = (self.retry * percent / 100).max(asked.unwrap_or_default());
+        self.at = Some(now + wait);
+        self.retry = (self.retry * 2).min(RETRY_MAX);
+        // The renewal itself may have written it.
+        self.signed_in = store::signed_in_at();
+        (self.failed, self.looked) = (true, now);
+    }
+
+    /// The sign-in has ended: only a new one is worth a try.
+    fn sign_in_needed(&mut self, now: u64) {
+        self.at = None;
+        (self.failed, self.looked) = (true, now);
+    }
 }
 
 /// Where `palimp-drived` is: next to this program (as the installer puts
@@ -133,6 +199,7 @@ token_file = {token_file}
 uid = {uid}
 gid = {gid}
 spool_gib = 5
+offline_grace_secs = {OFFLINE_GRACE}
 ",
         state = quoted(&state.join("drived").display().to_string()),
         endpoint = quoted(&endpoint(token)?),
@@ -146,18 +213,20 @@ spool_gib = 5
     ))
 }
 
-/// The first drive token: read and write when `write` and the person may
-/// edit, else read only.
-async fn first_token(
+/// A drive token: read and write when `write` and the person may edit, else
+/// read only. For a `running` mount a suspension is an error: with a token to
+/// read, the changes it has not sent would be refused for good.
+async fn drive_token(
     env: &Environment,
     client: &reqwest::Client,
     access: &str,
     device: &mut Device,
     write: bool,
+    running: bool,
 ) -> Result<MountToken> {
     if write {
         match device.mount_token(env, client, access, true).await {
-            Err(e) if api::denied(&e) => {}
+            Err(e) if api::denied(&e) && !(running && api::suspended(&e)) => {}
             other => return other,
         }
     }
@@ -171,6 +240,35 @@ fn state_dir(home: &Path, env: &Environment, person: Uuid, name: &str) -> PathBu
         .join(env.name)
         .join(person.to_string())
         .join(name)
+}
+
+/// Takes the mount whose state is in `state` for the folder `dir`. It is
+/// taken for as long as the returned file, or a copy of it in another
+/// process, is open.
+fn take(state: &Path, dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(state)?;
+    let (path, folder) = (state.join("mount.lock"), state.join("mounted-at"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let at = std::fs::read_to_string(&folder).unwrap_or_default();
+            bail!(
+                "This workspace is already mounted at {at}. Press Ctrl-C there or run \
+                 `toolrelay drive unmount {at}` first."
+            );
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("could not lock {}", path.display()));
+        }
+    }
+    store::write_private(&folder, dir.display().to_string().as_bytes())?;
+    Ok(lock)
 }
 
 /// The paths in the drive of the changes that ToolRelay has not taken.
@@ -318,24 +416,52 @@ struct Renewal<'a> {
 }
 
 impl Renewal<'_> {
-    /// Fetches and keeps the next drive token. A failed try drops the device,
-    /// so the next one opens it again: a new sign-in revokes and forgets the
-    /// one the mount holds. Another person's sign-in is [`OtherPerson`].
+    /// Fetches and keeps the next drive token. A device that is refused is
+    /// opened again before that counts: a new sign-in revokes and forgets the
+    /// one the mount holds. Another person's sign-in is [`OtherPerson`]; a
+    /// suspension of the workspace's payer is [`Later`].
     async fn next(&mut self) -> Result<MountToken> {
+        self.renewed().await.map_err(|e| {
+            if api::suspended(&e) {
+                Later::new("ToolRelay suspended the owner of this workspace").into()
+            } else {
+                e
+            }
+        })
+    }
+
+    async fn renewed(&mut self) -> Result<MountToken> {
         let access = auth::access_token(self.env, self.client).await?;
         if auth::person(&access)? != self.person {
             return Err(OtherPerson.into());
         }
-        let mut device = match self.device.take() {
-            Some(device) => device,
-            None => Device::open(self.env, self.client, &access, self.workspace, self.name).await?,
-        };
-        let token = device
-            .mount_token(self.env, self.client, &access, self.write)
-            .await?;
+        let (env, client) = (self.env, self.client);
+        if let Some(mut device) = self.device.take() {
+            match device.mount_token(env, client, &access, self.write).await {
+                Ok(token) => {
+                    self.keep(&token)?;
+                    self.device = Some(device);
+                    return Ok(token);
+                }
+                Err(e) if api::denied(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut device = Device::open(env, client, &access, self.workspace, self.name).await?;
+        let token = drive_token(env, client, &access, &mut device, self.write, true).await?;
         self.keep(&token)?;
         self.device = Some(device);
         Ok(token)
+    }
+
+    /// Ends the mount's access: the daemon opens nothing without the file.
+    fn forget(&self) -> Result<()> {
+        match std::fs::remove_file(&self.token_file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("could not delete {}", self.token_file.display()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Writes the files the daemon reads.
@@ -349,7 +475,7 @@ impl Renewal<'_> {
 }
 
 /// Mounts `workspace`, called `label` in messages, at `dir` and keeps it
-/// mounted until Ctrl-C or another person's sign-in; `name` names this computer if the mount enrolls it as a
+/// mounted until Ctrl-C, an unmount of `dir` or another person's sign-in; `name` names this computer if the mount enrolls it as a
 /// device.
 pub async fn mount(
     env: &Environment,
@@ -382,10 +508,12 @@ pub async fn mount(
     let home = store::home()?;
     let state = state_dir(&home, env, person, &mount_name);
     refuse_shared_state(&home, &state, &mount_name)?;
+    // Before anything the running mount reads is written.
+    let lock = take(&state, &dir)?;
     let mut device = Device::open(env, client, &access, workspace, name)
         .await
         .context(NOT_MOUNTED)?;
-    let token = first_token(env, client, &access, &mut device, !read_only)
+    let token = drive_token(env, client, &access, &mut device, !read_only, false)
         .await
         .context(NOT_MOUNTED)?;
     let mut renewal = Renewal {
@@ -432,18 +560,22 @@ pub async fn mount(
         .arg(&mount_name)
         .arg("--mountpoint")
         .arg(&dir)
+        // The daemon reads no input: this keeps the lock while it runs, also
+        // when this command line is closed before it.
+        .stdin(lock)
         .kill_on_drop(false)
         .spawn()
         .context("nothing was mounted: could not start palimp-drived; if it is missing, install the command line again")?;
-    let mut failed = false;
-    let mut lapses_at = token.expires_at;
-    let mut expires_at = expiry(&token);
+    // Until when the daemon opens files; the past once access has ended.
+    let mut opens_until = token.expires_at + OFFLINE_GRACE;
+    let mut writes = token.write;
+    let mut schedule = Schedule::new(expiry(&token), store::now());
     loop {
-        let wait = renew_in(expires_at, store::now());
         tokio::select! {
             status = child.wait() => {
                 let status = status?;
-                if status.success() { return Ok(()); }
+                // Its folder was unmounted.
+                if status.success() { return say_unsent(&state, &mount_name); }
                 bail!(
                     "palimp-drived ended ({status}), so the drive does not work. If {0} still \
                      looks mounted, run `toolrelay drive unmount {0}`. {UNSENT}",
@@ -454,18 +586,27 @@ pub async fn mount(
                 eprintln!("Unmounting; unsent changes are sent first.");
                 return end(&mut child, &state, &mount_name).await;
             }
-            () = tokio::time::sleep(wait) => {
-                match renewal.next().await {
+            () = tokio::time::sleep(Duration::from_secs(LOOK_EVERY)) => {
+                if !schedule.due(store::now(), store::signed_in_at()) {
+                    continue;
+                }
+                let renewed = renewal.next().await;
+                let now = store::now();
+                match renewed {
                     Ok(next) => {
-                        expires_at = expiry(&next);
-                        if failed {
-                            let works = if store::now() < lapses_at { "" } else { " The drive works again." };
+                        if schedule.failed {
+                            let works = if now < opens_until { "" } else { " The drive works again." };
                             eprintln!("Renewed the drive token.{works}");
-                            failed = false;
                         }
-                        lapses_at = next.expires_at;
+                        if writes && !next.write {
+                            eprintln!("You may only read this workspace now; ToolRelay refuses changes you make in the drive.");
+                        }
+                        writes = next.write;
+                        opens_until = next.expires_at + OFFLINE_GRACE;
+                        schedule = Schedule::new(expiry(&next), now);
                     }
                     Err(e) if e.is::<OtherPerson>() => {
+                        renewal.forget()?;
                         eprintln!(
                             "Another person has signed in on this computer. Unmounting your \
                              drive; unsent changes are sent first, as yours."
@@ -474,12 +615,22 @@ pub async fn mount(
                         bail!("the drive was unmounted: {e}; run `{}` to mount it again as yourself", env.login());
                     }
                     Err(e) => {
-                        failed = true;
+                        let goes_on = if e.is::<auth::SignInNeeded>() {
+                            schedule.sign_in_needed(now);
+                            "The mount goes on by itself once you have"
+                        } else {
+                            let asked = e.downcast_ref::<Later>().and_then(|l| l.1);
+                            schedule.failed(now, asked, rand::random_range(80..=120));
+                            "The mount keeps trying by itself"
+                        };
+                        if api::denied(&e) {
+                            renewal.forget()?;
+                            opens_until = 0;
+                        }
                         eprintln!(
-                            "Could not renew the drive token: {e:#}. {}",
-                            lapse(lapses_at, store::now())
+                            "Could not renew the drive token: {e:#}. {goes_on}. {}",
+                            lapse(opens_until, now)
                         );
-                        expires_at = store::now() + RENEW_BEFORE + RETRY.as_secs();
                     }
                 }
             }
@@ -487,18 +638,18 @@ pub async fn mount(
     }
 }
 
-/// What a failed renewal means while the current token lasts until
-/// `lapses_at`: the daemon refuses every operation without a valid one.
-fn lapse(lapses_at: u64, now: u64) -> String {
-    let left = lapses_at.saturating_sub(now);
-    if left > 0 {
+/// What a failed renewal means while the daemon opens files until
+/// `opens_until`.
+fn lapse(opens_until: u64, now: u64) -> String {
+    let hours = opens_until.saturating_sub(now).div_ceil(3_600);
+    if hours > 0 {
         format!(
-            "The mount keeps trying by itself. If that keeps failing, programs cannot read or write the drive \
-             after {left} seconds, until it works again."
+            "Until then, files already on this computer can be read and changed for {hours} more \
+             hours; changes are kept and sent later."
         )
     } else {
-        "The mount keeps trying by itself. Until that works, programs cannot read or write the drive; \
-         changes already made are kept and sent then."
+        "Until then, programs cannot read or write the drive; changes already made are kept and \
+         sent later."
             .to_owned()
     }
 }
@@ -511,6 +662,11 @@ async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Res
     if !status.success() {
         eprintln!("palimp-drived ended with {status}");
     }
+    say_unsent(state, name)
+}
+
+/// Says which changes ToolRelay has not taken, now that the mount has ended.
+fn say_unsent(state: &Path, name: &str) -> Result<()> {
     let left = unsent(state, name)?;
     if !left.waiting.is_empty() {
         eprintln!(
@@ -621,6 +777,7 @@ mod tests {
         assert!(text.contains("credentials_file = \"/state/storage.json\""));
         assert!(text.contains("endpoint = \"https://drive.preview.toolrelay.ai:7443\""));
         assert!(text.contains("committers = []"));
+        assert!(text.contains("offline_grace_secs = 86400"));
         assert!(!text.contains("service://"));
         // Renewal follows the earlier expiry.
         assert_eq!(expiry(&token(true)), 1_500);
@@ -644,12 +801,39 @@ mod tests {
     }
 
     #[test]
-    fn tokens_are_renewed_four_minutes_before_they_expire() {
-        assert_eq!(renew_in(1_000, 400), Duration::from_secs(360));
-        assert_eq!(renew_in(1_000, 760), Duration::ZERO);
-        // Already late, or past expiry: renew now.
-        assert_eq!(renew_in(1_000, 900), Duration::ZERO);
-        assert_eq!(renew_in(1_000, 2_000), Duration::ZERO);
+    fn a_token_is_renewed_before_it_expires_and_at_once_after_a_sleep() {
+        let mut schedule = Schedule::new(1_600, 1_000);
+        let same = schedule.signed_in;
+        assert!(!schedule.due(1_005, same));
+        assert!(!schedule.due(1_359, same) && schedule.due(1_360, same));
+        // Offline: 5, 10, 20 seconds, then up to 5 minutes, whatever happens
+        // to be asked for on top.
+        let mut now = 1_360;
+        for wait in [5, 10, 20, 40, 80, 160, 300, 300] {
+            schedule.failed(now, None, 100);
+            assert_eq!(schedule.at, Some(now + wait));
+            now += wait;
+        }
+        schedule.failed(now, Some(900), 100);
+        assert_eq!(schedule.at, Some(now + 900));
+        // The clock jumps two hours: at once, and from 5 seconds again.
+        let woken = now + 7_200;
+        assert!(schedule.due(woken, same));
+        schedule.failed(woken, None, 100);
+        assert_eq!(schedule.at, Some(woken + 5));
+        // A token that has not failed waits for nothing but its time.
+        assert!(Schedule::new(1_600, 1_000).due(8_200, same));
+        assert!(!Schedule::new(9_000, 1_000).due(8_200, same));
+    }
+
+    #[test]
+    fn an_ended_sign_in_is_not_asked_again_until_it_changes() {
+        let mut schedule = Schedule::new(1_600, 1_000);
+        let same = schedule.signed_in;
+        assert!(schedule.due(1_360, same));
+        schedule.sign_in_needed(1_360);
+        assert!(!schedule.due(1_365, same) && !schedule.due(90_000, same));
+        assert!(schedule.due(90_005, Some(SystemTime::now())));
     }
 
     /// A sign-in of `person`, as `toolrelay login` keeps it.
@@ -666,13 +850,22 @@ mod tests {
 
     /// A server that gives drive tokens to the one device in the returned
     /// cell, the last one enrolled; each token is due for renewal in a second.
-    async fn server() -> (Environment, Arc<Mutex<String>>) {
+    /// While the other cell holds a code, one to write is refused with it.
+    async fn server() -> (Environment, Arc<Mutex<String>>, Arc<Mutex<&'static str>>) {
         let active = Arc::new(Mutex::new(String::new()));
-        let held = active.clone();
+        let refusal = Arc::new(Mutex::new(""));
+        let (held, refused) = (active.clone(), refusal.clone());
         let env = crate::fake::serve(move |head, body| {
             let mut active = held.lock().unwrap();
             let path = head.split(' ').nth(1).unwrap();
-            if path.ends_with("/capabilities") {
+            if path.contains("/capabilities/identity/") {
+                let expires_unix = store::now() + 30 * 86_400;
+                let lease = serde_json::json!({
+                    "version": 1, "expires_unix": expires_unix, "status": "active",
+                });
+                let value = serde_json::json!({"value": {"value": lease}});
+                (200, value.to_string())
+            } else if path.ends_with("/capabilities") {
                 let body: serde_json::Value = serde_json::from_str(body).unwrap();
                 if body["change"]["action"] == "enroll_device" {
                     *active = body["key"].as_str().unwrap().to_owned();
@@ -686,10 +879,15 @@ mod tests {
                 }
             } else {
                 assert!(path.ends_with("/drive/mount-token"), "{path}");
+                let write = body == r#"{"write":true}"#;
+                let code = *refused.lock().unwrap();
+                if write && !code.is_empty() {
+                    return (403, format!(r#"{{"code":"{code}"}}"#));
+                }
                 let expires_at = store::now() + RENEW_BEFORE + 1;
                 let token = serde_json::json!({
                     "token": format!("of {active}"), "expires_at": expires_at,
-                    "drive": Uuid::nil(), "write": true, "endpoint": "https://drive",
+                    "drive": Uuid::nil(), "write": write, "endpoint": "https://drive",
                     "storage": {
                         "bucket": "b", "region": "r", "root": "data", "access_key_id": "k",
                         "secret_access_key": "s", "session_token": "t", "expires_at": expires_at,
@@ -699,7 +897,44 @@ mod tests {
             }
         })
         .await;
-        (env, active)
+        (env, active, refusal)
+    }
+
+    #[tokio::test]
+    async fn a_suspension_gives_a_running_mount_no_token_that_parks_its_unsent_changes() {
+        let test = "mount::tests::a_suspension_gives_a_running_mount_no_token_that_parks_its_unsent_changes";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
+        };
+        let (env, _, refusal) = server().await;
+        let client = reqwest::Client::new();
+        let mut renewal = Renewal {
+            env: &env,
+            client: &client,
+            workspace: Uuid::from_u128(7),
+            person: Uuid::from_u128(1),
+            name: "me",
+            write: true,
+            device: None,
+            token_file: home.join("token"),
+            credentials_file: home.join("storage.json"),
+        };
+        sign_in(&env, 1);
+        assert!(renewal.next().await.unwrap().write);
+        let kept = || ["token", "storage.json"].map(|f| std::fs::read(home.join(f)).unwrap());
+        let before = kept();
+        *refusal.lock().unwrap() = "payer_suspended";
+        // With the device it holds, and with the one it opens again.
+        for _ in 0..2 {
+            let error = renewal.next().await.unwrap_err();
+            assert!(error.is::<Later>() && !api::denied(&error), "{error:#}");
+            assert_eq!(kept(), before);
+        }
+        *refusal.lock().unwrap() = "";
+        assert!(renewal.next().await.unwrap().write);
+        // A role that was lowered is another matter.
+        *refusal.lock().unwrap() = "authorization_denied";
+        assert!(!renewal.next().await.unwrap().write);
     }
 
     #[tokio::test]
@@ -708,7 +943,7 @@ mod tests {
         let Some(home) = crate::fake::own_home(test) else {
             return;
         };
-        let (env, active) = server().await;
+        let (env, active, _) = server().await;
         let client = reqwest::Client::new();
         let mut renewal = Renewal {
             env: &env,
@@ -726,7 +961,6 @@ mod tests {
         // What `toolrelay login` does to this computer's devices.
         active.lock().unwrap().clear();
         crate::device::forget_all(&env).unwrap();
-        assert!(renewal.next().await.is_err());
         assert!(renewal.next().await.is_ok());
         assert!(renewal.next().await.is_ok());
     }
@@ -750,7 +984,7 @@ exit 1
 ";
         store::write_private(&daemon, script.as_bytes()).unwrap();
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (env, active) = server().await;
+        let (env, active, _) = server().await;
         let client = reqwest::Client::new();
         sign_in(&env, 1);
         let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));
@@ -773,8 +1007,32 @@ exit 1
             "no device of the other person"
         );
         let state = state_dir(&home, &env, Uuid::from_u128(1), "w-000000000000");
-        let token = std::fs::read_to_string(state.join("token")).unwrap();
-        assert_eq!(token, format!("of {first}"));
+        assert!(!state.join("token").exists(), "its access has ended");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_mount_is_refused_while_the_daemon_of_the_first_runs() {
+        // Alone in its process: what other tests start would hold the lock too.
+        let test = "mount::tests::a_second_mount_is_refused_while_the_daemon_of_the_first_runs";
+        let Some(state) = crate::fake::own_home(test) else {
+            return;
+        };
+        let lock = take(&state, Path::new("/first")).unwrap();
+        let mut daemon = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(lock)
+            .spawn()
+            .unwrap();
+        // This process holds the lock no more; the daemon does.
+        let refused = take(&state, Path::new("/second")).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("This workspace is already mounted at /first."),
+            "{refused}"
+        );
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        take(&state, Path::new("/second")).unwrap();
     }
 
     #[test]

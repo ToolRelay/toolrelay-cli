@@ -214,16 +214,6 @@ fn public_key(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
 }
 
-/// Taken by a process that reads, renews or enrolls this computer's devices,
-/// so two that start at once enroll one device. Free when it is dropped.
-fn lock(home: &Path) -> Result<std::fs::File> {
-    let path = home.join("devices.lock");
-    let taken = std::fs::create_dir_all(home)
-        .and_then(|()| std::fs::File::create(&path))
-        .and_then(|file| file.lock().map(|()| file));
-    taken.with_context(|| format!("could not lock {}", path.display()))
-}
-
 fn unreadable(path: &Path) -> String {
     format!(
         "{} is damaged; run `toolrelay login --env <environment>` to replace this computer's device",
@@ -316,7 +306,8 @@ impl Device {
     ) -> Result<Device> {
         let home = store::home()?;
         let path = dir(&home, env).join(format!("{workspace}.json"));
-        let _lock = tokio::task::spawn_blocking(move || lock(&home)).await??;
+        // Two that start at once enroll one device.
+        let _lock = store::lock("devices.lock").await?;
         if let Some(mut device) = Device::held(env, workspace)?
             && device.renew(env, client, access).await?
         {
@@ -386,11 +377,15 @@ impl Device {
         self.record.expires_unix = current.expires_unix;
         match step(Some(&current), store::now()) {
             Step::Make | Step::Keep => {}
-            Step::Ended => bail!(
-                "this computer's device was revoked in this workspace; \
-                 run `{}` to enroll it again",
-                env.login()
-            ),
+            Step::Ended => {
+                let text = format!(
+                    "this computer's device was revoked in this workspace; \
+                     run `{}` to enroll it again",
+                    env.login()
+                );
+                let code = String::new();
+                return Err(api::Denied { text, code }.into());
+            }
             Step::Renew => {
                 let expires_unix = store::now() + LEASE - CLOCK_SLACK;
                 self.record.version = api::change_capability(
@@ -565,23 +560,24 @@ impl Device {
                 client.post(&uri).header("DPoP", proof).form(&form)
             })
             .await?;
-        let status = reply.status();
+        let (status, after) = (reply.status(), api::retry_after(&reply));
         let value: serde_json::Value = reply.json().await.unwrap_or_default();
         if !status.is_success() {
             let error = value["error"].as_str().unwrap_or_default();
             if error == "invalid_grant" {
-                return Err(api::Denied(format!(
+                let text = format!(
                     "ToolRelay no longer accepts this computer's device or its access to the \
                      workspace; if that stays so, run `{}`, which enrolls it again",
                     env.login()
-                ))
-                .into());
+                );
+                let code = error.to_owned();
+                return Err(api::Denied { text, code }.into());
             }
-            return Err(Later(format!(
+            let text = format!(
                 "ToolRelay gave this computer's device no token ({}); try again in a minute",
                 api::status_line(status, error)
-            ))
-            .into());
+            );
+            return Err(Later(text, after).into());
         }
         serde_json::from_value(value).context("could not read the token of this computer's device")
     }
