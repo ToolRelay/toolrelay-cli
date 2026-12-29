@@ -35,14 +35,23 @@ const SLEPT: u64 = 15;
 /// (ToolRelay decision 0035).
 const OFFLINE_GRACE: u64 = 86_400;
 
+/// How long a sign-out waits for a drive to close: its program tries to unmount
+/// for 30 s, then sends changes for 30 s.
+const CLOSE_WAIT: Duration = Duration::from_secs(90);
+
+/// In a mount's state: the lock held while it is mounted, its folder, and the
+/// process ID of its `palimp-drived`.
+const LOCK: &str = "mount.lock";
+const FOLDER: &str = "mounted-at";
+const PID: &str = "daemon.pid";
+
 pub const NOT_MOUNTED: &str = "nothing was mounted";
 const UNSENT: &str = "Changes that were not sent yet are kept on this computer; \
                       mount the workspace again to send them.";
 
 /// When a running mount renews its token. Times are Unix seconds.
 struct Schedule {
-    /// `None`: not before the saved sign-in changes.
-    at: Option<u64>,
+    at: u64,
     /// Whether the last renewal failed.
     failed: bool,
     /// The wait after the next failure.
@@ -57,11 +66,9 @@ impl Schedule {
     /// Renews what expires at `expires_at`.
     fn new(expires_at: u64, now: u64) -> Schedule {
         Schedule {
-            at: Some(
-                expires_at
-                    .saturating_sub(RENEW_BEFORE)
-                    .max(now + LOOK_EVERY),
-            ),
+            at: expires_at
+                .saturating_sub(RENEW_BEFORE)
+                .max(now + LOOK_EVERY),
             failed: false,
             retry: RETRY,
             looked: now,
@@ -69,8 +76,8 @@ impl Schedule {
         }
     }
 
-    /// Whether to renew at `now`: it is time, or something has changed since
-    /// a failure: the computer woke up, or somebody signed in.
+    /// Whether to renew at `now`: it is time, somebody signed out, or something
+    /// has changed since a failure: the computer woke up, or somebody signed in.
     fn due(&mut self, now: u64, signed_in: Option<SystemTime>) -> bool {
         let slept = now.saturating_sub(self.looked) > SLEPT;
         let new_sign_in = self.signed_in != signed_in;
@@ -78,24 +85,17 @@ impl Schedule {
         if slept {
             self.retry = RETRY;
         }
-        let changed = new_sign_in || (slept && self.at.is_some());
-        (self.failed && changed) || self.at.is_some_and(|at| now >= at)
+        signed_in.is_none() || (self.failed && (new_sign_in || slept)) || now >= self.at
     }
 
     /// The renewal failed: tries again after `asked` seconds, when ToolRelay
     /// gave them, or after a wait that grows, `percent` of it.
     fn failed(&mut self, now: u64, asked: Option<u64>, percent: u64) {
         let wait = (self.retry * percent / 100).max(asked.unwrap_or_default());
-        self.at = Some(now + wait);
+        self.at = now + wait;
         self.retry = (self.retry * 2).min(RETRY_MAX);
         // The renewal itself may have written it.
         self.signed_in = store::signed_in_at();
-        (self.failed, self.looked) = (true, now);
-    }
-
-    /// The sign-in has ended: only a new one is worth a try.
-    fn sign_in_needed(&mut self, now: u64) {
-        self.at = None;
         (self.failed, self.looked) = (true, now);
     }
 }
@@ -214,19 +214,19 @@ offline_grace_secs = {OFFLINE_GRACE}
 }
 
 /// A drive token: read and write when `write` and the person may edit, else
-/// read only. For a `running` mount a suspension is an error: with a token to
-/// read, the changes it has not sent would be refused for good.
+/// read only. When changes may `wait` to be sent, a suspension is an error:
+/// with a token to read they would be refused for good.
 async fn drive_token(
     env: &Environment,
     client: &reqwest::Client,
     access: &str,
     device: &mut Device,
     write: bool,
-    running: bool,
+    wait: bool,
 ) -> Result<MountToken> {
     if write {
         match device.mount_token(env, client, access, true).await {
-            Err(e) if api::denied(&e) && !(running && api::suspended(&e)) => {}
+            Err(e) if api::denied(&e) && !(wait && api::suspended(&e)) => {}
             other => return other,
         }
     }
@@ -247,7 +247,7 @@ fn state_dir(home: &Path, env: &Environment, person: Uuid, name: &str) -> PathBu
 /// process, is open.
 fn take(state: &Path, dir: &Path) -> Result<File> {
     std::fs::create_dir_all(state)?;
-    let (path, folder) = (state.join("mount.lock"), state.join("mounted-at"));
+    let (path, folder) = (state.join(LOCK), state.join(FOLDER));
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -268,6 +268,11 @@ fn take(state: &Path, dir: &Path) -> Result<File> {
         }
     }
     store::write_private(&folder, dir.display().to_string().as_bytes())?;
+    // The program of an earlier mount.
+    match std::fs::remove_file(state.join(PID)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     Ok(lock)
 }
 
@@ -475,8 +480,8 @@ impl Renewal<'_> {
 }
 
 /// Mounts `workspace`, called `label` in messages, at `dir` and keeps it
-/// mounted until Ctrl-C, an unmount of `dir` or another person's sign-in; `name` names this computer if the mount enrolls it as a
-/// device.
+/// mounted until Ctrl-C, an unmount of `dir`, the end of the sign-in or another
+/// person's; `name` names this computer if the mount enrolls it as a device.
 pub async fn mount(
     env: &Environment,
     client: &reqwest::Client,
@@ -510,12 +515,26 @@ pub async fn mount(
     refuse_shared_state(&home, &state, &mount_name)?;
     // Before anything the running mount reads is written.
     let lock = take(&state, &dir)?;
+    // A token to read would have them refused.
+    let waiting = unsent(&state, &mount_name)?.waiting.len();
+    if read_only && waiting > 0 {
+        bail!(
+            "nothing was mounted: changes to this drive wait on this computer to be sent: \
+             {waiting}. Mount it without `--read-only` to send them first."
+        );
+    }
     let mut device = Device::open(env, client, &access, workspace, name)
         .await
         .context(NOT_MOUNTED)?;
-    let token = drive_token(env, client, &access, &mut device, !read_only, false)
-        .await
-        .context(NOT_MOUNTED)?;
+    let token = match drive_token(env, client, &access, &mut device, !read_only, waiting > 0).await
+    {
+        Err(e) if api::suspended(&e) => bail!(
+            "nothing was mounted: ToolRelay suspended the owner of this workspace, and changes \
+             to this drive wait on this computer: {waiting}. They are kept; mount it again when \
+             the suspension has ended to send them."
+        ),
+        other => other.context(NOT_MOUNTED)?,
+    };
     let mut renewal = Renewal {
         env,
         client,
@@ -572,6 +591,9 @@ pub async fn mount(
         .kill_on_drop(false)
         .spawn()
         .context("nothing was mounted: could not start palimp-drived; if it is missing, install the command line again")?;
+    if let Some(pid) = child.id() {
+        store::write_private(&state.join(PID), pid.to_string().as_bytes())?;
+    }
     // Until when the daemon opens files; the past once access has ended.
     let mut opens_until = token.expires_at + OFFLINE_GRACE;
     let mut writes = token.write;
@@ -620,21 +642,22 @@ pub async fn mount(
                         end(&mut child, &state, &mount_name).await?;
                         bail!("the drive was unmounted: {e}; run `{}` to mount it again as yourself", env.login());
                     }
+                    Err(e) if e.is::<auth::SignInNeeded>() => {
+                        eprintln!("Your sign-in has ended. Unmounting your drive; unsent changes are sent first.");
+                        // The token goes last: what programs still hold is saved.
+                        end(&mut child, &state, &mount_name).await?;
+                        renewal.forget()?;
+                        bail!("the drive was unmounted: {e}, then mount it again");
+                    }
                     Err(e) => {
-                        let goes_on = if e.is::<auth::SignInNeeded>() {
-                            schedule.sign_in_needed(now);
-                            "The mount goes on by itself once you have"
-                        } else {
-                            let asked = e.downcast_ref::<Later>().and_then(|l| l.1);
-                            schedule.failed(now, asked, rand::random_range(80..=120));
-                            "The mount keeps trying by itself"
-                        };
+                        let asked = e.downcast_ref::<Later>().and_then(|l| l.1);
+                        schedule.failed(now, asked, rand::random_range(80..=120));
                         if api::denied(&e) {
                             renewal.forget()?;
                             opens_until = 0;
                         }
                         eprintln!(
-                            "Could not renew the drive token: {e:#}. {goes_on}. {}",
+                            "Could not renew the drive token: {e:#}. The mount keeps trying by itself. {}",
                             lapse(opens_until, now)
                         );
                     }
@@ -698,14 +721,69 @@ fn say_unsent(state: &Path, name: &str) -> Result<()> {
 async fn stop(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(pid.to_string())
-            .status()
-            .await;
+        terminate(&pid.to_string()).await;
         return;
     }
     let _ = child.start_kill();
+}
+
+#[cfg(unix)]
+async fn terminate(pid: &str) {
+    let _ = tokio::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid)
+        .status()
+        .await;
+}
+
+/// The folders in `dir`; none when it is not there.
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
+/// Whether the mount whose state is in `state` is mounted.
+fn mounted(state: &Path) -> bool {
+    File::open(state.join(LOCK))
+        .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// Closes every drive this program has mounted, before a sign-out: says which,
+/// then what each could not send. A mount whose command line runs sees its
+/// program end and ends too.
+pub async fn close_all() -> Result<()> {
+    let states = folders(&store::home()?.join("mounts"))
+        .into_iter()
+        .flat_map(|env| folders(&env))
+        .flat_map(|person| folders(&person))
+        .filter(|state| mounted(state));
+    let mut open = Vec::new();
+    for state in states {
+        let at = std::fs::read_to_string(state.join(FOLDER)).unwrap_or_default();
+        eprintln!("Signing out closes the drive at {at}; unsent changes are sent first.");
+        #[cfg(unix)]
+        if let Ok(pid) = std::fs::read_to_string(state.join(PID)) {
+            terminate(&pid).await;
+        }
+        open.push((state, at));
+    }
+    let until = tokio::time::Instant::now() + CLOSE_WAIT;
+    for (state, at) in open {
+        while mounted(&state) && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if mounted(&state) {
+            eprintln!(
+                "The drive at {at} is still closing. If it stays, close the programs that use it \
+                 and run `toolrelay drive unmount {at}`."
+            );
+        }
+        // Without it the drive's program opens nothing.
+        let _ = std::fs::remove_file(state.join("token"));
+        let name = state.file_name().unwrap_or_default().to_string_lossy();
+        say_unsent(&state, &name)?;
+    }
+    Ok(())
 }
 
 /// Unmounts `dir` with the system's own tool, for a mount whose command line
@@ -814,8 +892,12 @@ mod tests {
 
     #[test]
     fn a_token_is_renewed_before_it_expires_and_at_once_after_a_sleep() {
-        let mut schedule = Schedule::new(1_600, 1_000);
-        let same = schedule.signed_in;
+        let same = Some(SystemTime::now());
+        let new = |expires_at| Schedule {
+            signed_in: same,
+            ..Schedule::new(expires_at, 1_000)
+        };
+        let mut schedule = new(1_600);
         assert!(!schedule.due(1_005, same));
         assert!(!schedule.due(1_359, same) && schedule.due(1_360, same));
         // Offline: 5, 10, 20 seconds, then up to 5 minutes, whatever happens
@@ -823,29 +905,21 @@ mod tests {
         let mut now = 1_360;
         for wait in [5, 10, 20, 40, 80, 160, 300, 300] {
             schedule.failed(now, None, 100);
-            assert_eq!(schedule.at, Some(now + wait));
+            assert_eq!(schedule.at, now + wait);
             now += wait;
         }
         schedule.failed(now, Some(900), 100);
-        assert_eq!(schedule.at, Some(now + 900));
+        assert_eq!(schedule.at, now + 900);
         // The clock jumps two hours: at once, and from 5 seconds again.
         let woken = now + 7_200;
         assert!(schedule.due(woken, same));
         schedule.failed(woken, None, 100);
-        assert_eq!(schedule.at, Some(woken + 5));
+        assert_eq!(schedule.at, woken + 5);
         // A token that has not failed waits for nothing but its time.
-        assert!(Schedule::new(1_600, 1_000).due(8_200, same));
-        assert!(!Schedule::new(9_000, 1_000).due(8_200, same));
-    }
-
-    #[test]
-    fn an_ended_sign_in_is_not_asked_again_until_it_changes() {
-        let mut schedule = Schedule::new(1_600, 1_000);
-        let same = schedule.signed_in;
-        assert!(schedule.due(1_360, same));
-        schedule.sign_in_needed(1_360);
-        assert!(!schedule.due(1_365, same) && !schedule.due(90_000, same));
-        assert!(schedule.due(90_005, Some(SystemTime::now())));
+        assert!(new(1_600).due(8_200, same));
+        assert!(!new(9_000).due(8_200, same));
+        // A sign-out is seen at the next look.
+        assert!(new(9_000).due(1_005, None));
     }
 
     /// A sign-in of `person`, as `toolrelay login` keeps it.
@@ -977,25 +1051,121 @@ mod tests {
         assert!(renewal.next().await.is_ok());
     }
 
-    /// A shell script stands in for `palimp-drived`; nothing is mounted.
+    /// Puts a shell script in the place of `palimp-drived`, which mounts
+    /// nothing. It leaves `started` in `home`, then a line in `stopped` for each
+    /// signal, and ends a second after the first.
+    #[cfg(unix)]
+    fn stand_in(home: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let daemon = home.join("bin").join("palimp-drived");
+        let script = "#!/bin/sh
+trap 'echo >> \"$TOOLRELAY_HOME/stopped\"; left=10' TERM
+touch \"$TOOLRELAY_HOME/started\"
+left=300
+while [ $left -gt 0 ]; do sleep 0.1; left=$((left - 1)); done
+[ -e \"$TOOLRELAY_HOME/stopped\" ]
+";
+        store::write_private(&daemon, script.as_bytes()).unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn started(home: &Path) {
+        while !home.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_end_of_the_sign_in_closes_the_drive() {
+        let test = "mount::tests::the_end_of_the_sign_in_closes_the_drive";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
+        };
+        stand_in(&home);
+        let (env, ..) = server().await;
+        let client = reqwest::Client::new();
+        let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));
+        let token = state_dir(&home, &env, Uuid::from_u128(1), "w-000000000000").join("token");
+        for signs_out in [true, false] {
+            sign_in(&env, 1);
+            let run = mount(&env, &client, workspace, "drive", &dir, false, "me");
+            let wait = Duration::from_secs(20);
+            let (ended, ()) = tokio::join!(tokio::time::timeout(wait, run), async {
+                started(&home).await;
+                assert!(token.exists());
+                if signs_out {
+                    // The mount's command line may still be starting.
+                    while !token.with_file_name(PID).exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    close_all().await.unwrap();
+                    assert!(!mounted(token.parent().unwrap()));
+                    auth::logout(&client).await.unwrap();
+                } else {
+                    // As when the sign-in service says that it has ended.
+                    store::forget_credentials().unwrap();
+                }
+            });
+            match ended.unwrap() {
+                Ok(()) => assert!(signs_out),
+                Err(e) => assert!(
+                    !signs_out && e.to_string().contains("not signed in"),
+                    "{e:#}"
+                ),
+            }
+            // One signal: a second one would end the wait for the unmount.
+            assert_eq!(std::fs::read(home.join("stopped")).unwrap(), b"\n");
+            assert!(!token.exists());
+            for file in ["started", "stopped"] {
+                std::fs::remove_file(home.join(file)).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_mounted_to_read_while_changes_wait() {
+        let test = "mount::tests::nothing_is_mounted_to_read_while_changes_wait";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
+        };
+        let (env, _, refusal) = server().await;
+        *refusal.lock().unwrap() = "payer_suspended";
+        let client = reqwest::Client::new();
+        sign_in(&env, 1);
+        let name = "w-000000000000";
+        let state = state_dir(&home, &env, Uuid::from_u128(1), name);
+        let log = state.join("drived").join(name).join("journal/log");
+        let waits = "{\"t\":\"put\",\"seq\":1,\"state\":\"unsent\",\"path\":\"/a.md\"}\n";
+        store::write_private(&log, waits.as_bytes()).unwrap();
+        let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));
+        for (read_only, why) in [(false, "suspended"), (true, "--read-only")] {
+            let error = mount(&env, &client, workspace, "drive", &dir, read_only, "me")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(why) && error.contains(": 1."), "{error}");
+            assert!(!state.join("token").exists());
+        }
+        // Without them a suspended workspace is mounted to read, as ever.
+        let access = auth::access_token(&env, &client).await.unwrap();
+        let mut device = Device::open(&env, &client, &access, workspace, "me")
+            .await
+            .unwrap();
+        let token = drive_token(&env, &client, &access, &mut device, true, false).await;
+        assert!(!token.unwrap().write);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn another_persons_sign_in_ends_the_mount_and_never_gives_it_a_token() {
-        use std::os::unix::fs::PermissionsExt;
         let test =
             "mount::tests::another_persons_sign_in_ends_the_mount_and_never_gives_it_a_token";
         let Some(home) = crate::fake::own_home(test) else {
             return;
         };
-        let daemon = home.join("bin").join("palimp-drived");
-        let script = "#!/bin/sh
-trap 'touch \"$TOOLRELAY_HOME/stopped\"; exit 0' TERM
-touch \"$TOOLRELAY_HOME/started\"
-for i in $(seq 300); do sleep 0.1; done
-exit 1
-";
-        store::write_private(&daemon, script.as_bytes()).unwrap();
-        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        stand_in(&home);
         let (env, active, _) = server().await;
         let client = reqwest::Client::new();
         sign_in(&env, 1);
@@ -1003,9 +1173,7 @@ exit 1
         let run = mount(&env, &client, workspace, "drive", &dir, false, "me");
         let mut first = String::new();
         let (ended, ()) = tokio::join!(tokio::time::timeout(Duration::from_secs(20), run), async {
-            while !home.join("started").exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            started(&home).await;
             first.clone_from(&active.lock().unwrap());
             sign_in(&env, 2);
             crate::device::forget_all(&env).unwrap();

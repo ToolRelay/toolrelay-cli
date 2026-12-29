@@ -38,7 +38,8 @@ struct Cli {
 enum Command {
     /// Sign in with your browser.
     Login,
-    /// Sign out on this computer, of the environment you signed in to.
+    /// Sign out on this computer, of the environment you signed in to. Closes
+    /// the drives mounted here.
     Logout,
     /// List the workspaces you can mount.
     Workspaces,
@@ -241,6 +242,7 @@ async fn run() -> Result<()> {
                 })?;
         }
         Command::Logout => {
+            mount::close_all().await?;
             auth::logout(&client).await?;
             eprintln!("Signed out on this computer.");
         }

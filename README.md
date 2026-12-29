@@ -86,11 +86,17 @@ until it does, its commands say so and only `--env preview` works.
   Its state is kept per environment and person in `mounts/`, so changes that
   could not be sent are only ever sent by the person who made them, when they
   mount the workspace again.
-- **Offline:** without a connection, or once your sign-in has ended, the files
-  already on this computer can be read and changed for a day; changes wait
-  there and are sent once ToolRelay is reached again. When ToolRelay refuses
-  this computer, the drive closes at once. After a sleep the mount renews its access by itself; when your sign-in
-  has ended it says so, and goes on once you have run `toolrelay login`.
+- **Offline:** without a connection the files already on this computer can be
+  read and changed for a day; changes wait there and are sent once ToolRelay is
+  reached again. When ToolRelay refuses this computer, the drive closes at once.
+  After a sleep the mount renews its access by itself.
+- **Signing out** closes the drives mounted on this computer, and so does a
+  sign-in that has ended, once the mount learns of it. Unsent changes are sent
+  first; what cannot be sent stays on this computer, is counted, and goes on
+  when you have signed in and mounted the workspace again.
+- **Waiting changes:** while changes wait, a workspace is not mounted with
+  `--read-only` or while ToolRelay has suspended its owner: they would be
+  refused.
 - **One mount:** a workspace is mounted in one folder at a time on a computer.
   The mount ends when its folder is unmounted; what could not be sent is kept
   and sent by the next mount.
