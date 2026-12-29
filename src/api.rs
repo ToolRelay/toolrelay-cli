@@ -75,9 +75,16 @@ pub fn denied(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Denied>().is_some()
 }
 
-/// ToolRelay could not be reached or is busy: the same may work later.
+/// ToolRelay could not be reached or is busy: the same may work later, but not
+/// before the seconds of its `Retry-After`, when it gave one.
 #[derive(Debug)]
-pub struct Later(pub String);
+pub struct Later(pub String, pub Option<u64>);
+
+impl Later {
+    pub fn new(text: impl Into<String>) -> Later {
+        Later(text.into(), None)
+    }
+}
 
 impl std::fmt::Display for Later {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,9 +96,15 @@ impl std::error::Error for Later {}
 
 /// Sends `request`; an error says that ToolRelay could not be reached.
 pub async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    request.send().await.context(Later(
-        "could not reach ToolRelay; check your connection".into(),
+    request.send().await.context(Later::new(
+        "could not reach ToolRelay; check your connection",
     ))
+}
+
+/// The seconds of `reply`'s `Retry-After`.
+pub fn retry_after(reply: &reqwest::Response) -> Option<u64> {
+    let value = reply.headers().get(reqwest::header::RETRY_AFTER)?;
+    value.to_str().ok()?.trim().parse().ok()
 }
 
 /// `status` and the server's `code`, when it gave one.
@@ -102,7 +115,7 @@ pub fn status_line(status: reqwest::StatusCode, code: &str) -> String {
 }
 
 pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Error {
-    let status = reply.status();
+    let (status, after) = (reply.status(), retry_after(&reply));
     let body = reply.text().await.unwrap_or_default();
     let code = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
@@ -122,9 +135,10 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
             "ToolRelay did not find it ({line}); `{}` lists what you can mount",
             env.command("workspaces")
         ),
-        429 | 500.. => Later(format!(
-            "ToolRelay is busy or down ({line}); try again in a minute"
-        ))
+        429 | 500.. => Later(
+            format!("ToolRelay is busy or down ({line}); try again in a minute"),
+            after,
+        )
         .into(),
         _ => anyhow::anyhow!(
             "ToolRelay refused the request ({line}); if it does so again, install the newest version"

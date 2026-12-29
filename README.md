@@ -79,15 +79,18 @@ until it does, its commands say so and only `--env preview` works.
   reach only this workspace's drive in ToolRelay's storage (Amazon S3,
   Frankfurt): reading it, and adding new content when you may write. The
   command line renews both while the mount runs, so removing your access
-  takes effect within an hour at most. When it cannot renew them, for example
-  offline or signed out, programs can read and write the drive until the drive
-  token ends, 10 minutes at most; then every read and write is refused until a
-  renewal works. Changes already made are kept and sent then.
+  takes effect when it next asks, within minutes, or within a day on a computer
+  that cannot reach ToolRelay.
 - **One person:** a mount belongs to the person who started it. When another
   person signs in on this computer, the mount sends its changes and unmounts.
   Its state is kept per environment and person in `mounts/`, so changes that
   could not be sent are only ever sent by the person who made them, when they
   mount the workspace again.
+- **Offline:** without a connection, or once your sign-in has ended, the files
+  already on this computer can be read and changed for a day; changes wait
+  there and are sent once ToolRelay is reached again. When ToolRelay refuses
+  this computer, the drive closes at once. After a sleep the mount renews its access by itself; when your sign-in
+  has ended it says so, and goes on once you have run `toolrelay login`.
 - **One mount:** a workspace is mounted in one folder at a time on a computer.
   The mount ends when its folder is unmounted; what could not be sent is kept
   and sent by the next mount.

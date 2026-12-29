@@ -73,6 +73,12 @@ pub fn load_credentials() -> Result<Option<Credentials>> {
     }
 }
 
+/// When the saved sign-in was last written; `None` without one.
+pub fn signed_in_at() -> Option<std::time::SystemTime> {
+    let saved = home().ok()?.join("credentials.json");
+    saved.metadata().and_then(|m| m.modified()).ok()
+}
+
 pub fn save_credentials(credentials: &Credentials) -> Result<()> {
     write_private(
         &home()?.join("credentials.json"),

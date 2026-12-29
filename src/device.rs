@@ -386,11 +386,14 @@ impl Device {
         self.record.expires_unix = current.expires_unix;
         match step(Some(&current), store::now()) {
             Step::Make | Step::Keep => {}
-            Step::Ended => bail!(
-                "this computer's device was revoked in this workspace; \
-                 run `{}` to enroll it again",
-                env.login()
-            ),
+            Step::Ended => {
+                return Err(api::Denied(format!(
+                    "this computer's device was revoked in this workspace; \
+                     run `{}` to enroll it again",
+                    env.login()
+                ))
+                .into());
+            }
             Step::Renew => {
                 let expires_unix = store::now() + LEASE - CLOCK_SLACK;
                 self.record.version = api::change_capability(
@@ -565,7 +568,7 @@ impl Device {
                 client.post(&uri).header("DPoP", proof).form(&form)
             })
             .await?;
-        let status = reply.status();
+        let (status, after) = (reply.status(), api::retry_after(&reply));
         let value: serde_json::Value = reply.json().await.unwrap_or_default();
         if !status.is_success() {
             let error = value["error"].as_str().unwrap_or_default();
@@ -577,11 +580,11 @@ impl Device {
                 ))
                 .into());
             }
-            return Err(Later(format!(
+            let text = format!(
                 "ToolRelay gave this computer's device no token ({}); try again in a minute",
                 api::status_line(status, error)
-            ))
-            .into());
+            );
+            return Err(Later(text, after).into());
         }
         serde_json::from_value(value).context("could not read the token of this computer's device")
     }

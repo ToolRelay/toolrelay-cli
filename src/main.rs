@@ -371,6 +371,9 @@ mod tests {
     /// The server refuses a workspace list that names no owner, and pages.
     #[tokio::test]
     async fn workspaces_of_every_owner_are_listed_and_a_shared_name_is_refused() {
+        // The operation as `toolrelay-platform/contracts/resource/v1` has it.
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../contract/list-owner-workspaces.json")).unwrap();
         let [org1, org2, a, b, c, d] = [1, 2, 3, 4, 5, 6].map(Uuid::from_u128);
         let env = fake::serve(move |head, _| {
             let page = |items: &[(Uuid, &str)], next: Option<&str>| {
@@ -385,6 +388,20 @@ mod tests {
             let url = url::Url::parse(&format!("http://fake{target}")).unwrap();
             let query: Vec<_> = url.query_pairs().collect();
             let query: Vec<_> = query.iter().map(|(k, v)| (&**k, &**v)).collect();
+            if url.path() == "/api/v1/workspaces" {
+                let known = contract["parameters"].as_array().unwrap();
+                for (name, value) in &query {
+                    let parameter = known.iter().find(|p| p["name"] == *name);
+                    let schema = &parameter.expect(name)["schema"];
+                    if let Some(values) = schema["enum"].as_array() {
+                        assert!(values.iter().any(|v| v == value), "{name}={value}");
+                    }
+                }
+                for parameter in known.iter().filter(|p| p["required"] == true) {
+                    let sent = query.iter().any(|(name, _)| parameter["name"] == *name);
+                    assert!(sent, "{parameter}");
+                }
+            }
             let (org1, org2) = (org1.to_string(), org2.to_string());
             match (url.path(), query.as_slice()) {
                 ("/api/v1/workspaces", [("kind", "personal")]) => page(&[(a, "Mine")], Some("+/=")),
