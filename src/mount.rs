@@ -6,6 +6,7 @@
 //! and from storage; changes are committed through ToolRelay's drive endpoint.
 
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -171,6 +172,35 @@ fn state_dir(home: &Path, env: &Environment, person: Uuid, name: &str) -> PathBu
         .join(env.name)
         .join(person.to_string())
         .join(name)
+}
+
+/// Takes the mount whose state is in `state` for the folder `dir`. It is
+/// taken for as long as the returned file, or a copy of it in another
+/// process, is open.
+fn take(state: &Path, dir: &Path) -> Result<File> {
+    std::fs::create_dir_all(state)?;
+    let (path, folder) = (state.join("mount.lock"), state.join("mounted-at"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let at = std::fs::read_to_string(&folder).unwrap_or_default();
+            bail!(
+                "This workspace is already mounted at {at}. Press Ctrl-C there or run \
+                 `toolrelay drive unmount {at}` first."
+            );
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("could not lock {}", path.display()));
+        }
+    }
+    store::write_private(&folder, dir.display().to_string().as_bytes())?;
+    Ok(lock)
 }
 
 /// The paths in the drive of the changes that ToolRelay has not taken.
@@ -349,7 +379,7 @@ impl Renewal<'_> {
 }
 
 /// Mounts `workspace`, called `label` in messages, at `dir` and keeps it
-/// mounted until Ctrl-C or another person's sign-in; `name` names this computer if the mount enrolls it as a
+/// mounted until Ctrl-C, an unmount of `dir` or another person's sign-in; `name` names this computer if the mount enrolls it as a
 /// device.
 pub async fn mount(
     env: &Environment,
@@ -382,6 +412,8 @@ pub async fn mount(
     let home = store::home()?;
     let state = state_dir(&home, env, person, &mount_name);
     refuse_shared_state(&home, &state, &mount_name)?;
+    // Before anything the running mount reads is written.
+    let lock = take(&state, &dir)?;
     let mut device = Device::open(env, client, &access, workspace, name)
         .await
         .context(NOT_MOUNTED)?;
@@ -432,6 +464,9 @@ pub async fn mount(
         .arg(&mount_name)
         .arg("--mountpoint")
         .arg(&dir)
+        // The daemon reads no input: this keeps the lock while it runs, also
+        // when this command line is closed before it.
+        .stdin(lock)
         .kill_on_drop(false)
         .spawn()
         .context("nothing was mounted: could not start palimp-drived; if it is missing, install the command line again")?;
@@ -443,7 +478,8 @@ pub async fn mount(
         tokio::select! {
             status = child.wait() => {
                 let status = status?;
-                if status.success() { return Ok(()); }
+                // Its folder was unmounted.
+                if status.success() { return say_unsent(&state, &mount_name); }
                 bail!(
                     "palimp-drived ended ({status}), so the drive does not work. If {0} still \
                      looks mounted, run `toolrelay drive unmount {0}`. {UNSENT}",
@@ -511,6 +547,11 @@ async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Res
     if !status.success() {
         eprintln!("palimp-drived ended with {status}");
     }
+    say_unsent(state, name)
+}
+
+/// Says which changes ToolRelay has not taken, now that the mount has ended.
+fn say_unsent(state: &Path, name: &str) -> Result<()> {
     let left = unsent(state, name)?;
     if !left.waiting.is_empty() {
         eprintln!(
@@ -775,6 +816,28 @@ exit 1
         let state = state_dir(&home, &env, Uuid::from_u128(1), "w-000000000000");
         let token = std::fs::read_to_string(state.join("token")).unwrap();
         assert_eq!(token, format!("of {first}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_mount_is_refused_while_the_daemon_of_the_first_runs() {
+        let state = std::env::temp_dir().join(format!("toolrelay-test-{}", Uuid::new_v4()));
+        let lock = take(&state, Path::new("/first")).unwrap();
+        let mut daemon = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(lock)
+            .spawn()
+            .unwrap();
+        // This process holds the lock no more; the daemon does.
+        let refused = take(&state, Path::new("/second")).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("This workspace is already mounted at /first."),
+            "{refused}"
+        );
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        take(&state, Path::new("/second")).unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

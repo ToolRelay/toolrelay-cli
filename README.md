@@ -88,6 +88,9 @@ until it does, its commands say so and only `--env preview` works.
   Its state is kept per environment and person in `mounts/`, so changes that
   could not be sent are only ever sent by the person who made them, when they
   mount the workspace again.
+- **One mount:** a workspace is mounted in one folder at a time on a computer.
+  The mount ends when its folder is unmounted; what could not be sent is kept
+  and sent by the next mount.
 - The mount is served by `palimp-drived`. It reads and writes file content
   straight to storage and sends every change to ToolRelay's drive endpoint
   over TLS, which records it. It never reads AWS credentials of your own.
