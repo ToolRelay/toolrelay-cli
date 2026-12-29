@@ -37,7 +37,7 @@ const OFFLINE_GRACE: u64 = 86_400;
 
 /// How long a sign-out waits for a drive to close: its program tries to unmount
 /// for 30 s, then sends changes for 30 s.
-const CLOSE_WAIT: Duration = Duration::from_secs(90);
+const CLOSE_WAIT: Duration = Duration::from_secs(120);
 
 /// In a mount's state: the lock held while it is mounted, its folder, and the
 /// process ID of its `palimp-drived`.
@@ -523,18 +523,23 @@ pub async fn mount(
              {waiting}. Mount it without `--read-only` to send them first."
         );
     }
+    let refused = |e: anyhow::Error| {
+        if waiting > 0 && api::suspended(&e) {
+            anyhow::anyhow!(
+                "nothing was mounted: ToolRelay suspended the owner of this workspace, and changes \
+                 to this drive wait on this computer: {waiting}. They are kept; mount it again when \
+                 the suspension has ended to send them."
+            )
+        } else {
+            e.context(NOT_MOUNTED)
+        }
+    };
     let mut device = Device::open(env, client, &access, workspace, name)
         .await
-        .context(NOT_MOUNTED)?;
-    let token = match drive_token(env, client, &access, &mut device, !read_only, waiting > 0).await
-    {
-        Err(e) if api::suspended(&e) => bail!(
-            "nothing was mounted: ToolRelay suspended the owner of this workspace, and changes \
-             to this drive wait on this computer: {waiting}. They are kept; mount it again when \
-             the suspension has ended to send them."
-        ),
-        other => other.context(NOT_MOUNTED)?,
-    };
+        .map_err(refused)?;
+    let token = drive_token(env, client, &access, &mut device, !read_only, waiting > 0)
+        .await
+        .map_err(refused)?;
     let mut renewal = Renewal {
         env,
         client,
@@ -694,6 +699,9 @@ fn lapse(opens_until: u64, now: u64) -> String {
 /// could not send. Each further Ctrl-C tells the daemon again, which ends its
 /// wait for an unmount that hangs.
 async fn end(child: &mut tokio::process::Child, state: &Path, name: &str) -> Result<()> {
+    // A sign-out that comes now only waits: a second signal would end the
+    // daemon's own wait for the unmount.
+    let _ = std::fs::remove_file(state.join(PID));
     let status = loop {
         stop(child).await;
         tokio::select! {
@@ -800,15 +808,14 @@ pub async fn close_all() -> Result<()> {
     for state in states {
         let at = std::fs::read_to_string(state.join(FOLDER)).unwrap_or_default();
         eprintln!("Signing out closes the drive at {at}; unsent changes are sent first.");
-        #[cfg(unix)]
-        if let Ok(pid) = std::fs::read_to_string(state.join(PID)) {
-            terminate(&pid).await;
-        }
-        open.push((state, at));
+        let told = tell(&state).await;
+        open.push((state, at, told));
     }
     let until = tokio::time::Instant::now() + CLOSE_WAIT;
-    for (state, at) in open {
+    for (state, at, mut told) in open {
         while mounted(&state) && tokio::time::Instant::now() < until {
+            // A mount that was just starting has its daemon by now.
+            told = told || tell(&state).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         if mounted(&state) {
@@ -820,9 +827,23 @@ pub async fn close_all() -> Result<()> {
         // Without it the drive's program opens nothing.
         let _ = std::fs::remove_file(state.join("token"));
         let name = state.file_name().unwrap_or_default().to_string_lossy();
-        say_unsent(&state, &name)?;
+        if let Err(e) = say_unsent(&state, &name) {
+            eprintln!("Could not read which changes to the drive at {at} were not sent: {e:#}");
+        }
     }
     Ok(())
+}
+
+/// Asks the daemon of the mount in `state` to stop; false while it has none.
+async fn tell(state: &Path) -> bool {
+    let Ok(pid) = std::fs::read_to_string(state.join(PID)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    terminate(&pid).await;
+    #[cfg(not(unix))]
+    let _ = pid;
+    true
 }
 
 /// Unmounts `dir` with the system's own tool, for a mount whose command line
