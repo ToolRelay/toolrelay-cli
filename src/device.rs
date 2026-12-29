@@ -387,12 +387,13 @@ impl Device {
         match step(Some(&current), store::now()) {
             Step::Make | Step::Keep => {}
             Step::Ended => {
-                return Err(api::Denied(format!(
+                let text = format!(
                     "this computer's device was revoked in this workspace; \
                      run `{}` to enroll it again",
                     env.login()
-                ))
-                .into());
+                );
+                let code = String::new();
+                return Err(api::Denied { text, code }.into());
             }
             Step::Renew => {
                 let expires_unix = store::now() + LEASE - CLOCK_SLACK;
@@ -573,12 +574,13 @@ impl Device {
         if !status.is_success() {
             let error = value["error"].as_str().unwrap_or_default();
             if error == "invalid_grant" {
-                return Err(api::Denied(format!(
+                let text = format!(
                     "ToolRelay no longer accepts this computer's device or its access to the \
                      workspace; if that stays so, run `{}`, which enrolls it again",
                     env.login()
-                ))
-                .into());
+                );
+                let code = error.to_owned();
+                return Err(api::Denied { text, code }.into());
             }
             let text = format!(
                 "ToolRelay gave this computer's device no token ({}); try again in a minute",

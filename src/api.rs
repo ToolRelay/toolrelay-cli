@@ -60,11 +60,15 @@ pub fn api(env: &Environment, path: &str) -> String {
 /// ToolRelay refused the caller access (403), in words for the person: a grant
 /// they lack, or a device that is revoked or no longer theirs.
 #[derive(Debug)]
-pub struct Denied(pub String);
+pub struct Denied {
+    pub text: String,
+    /// ToolRelay's `code` for it, empty when it gave none.
+    pub code: String,
+}
 
 impl std::fmt::Display for Denied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -73,6 +77,14 @@ impl std::error::Error for Denied {}
 /// Whether `error` is ToolRelay refusing access.
 pub fn denied(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Denied>().is_some()
+}
+
+/// Whether ToolRelay refused because it suspended who pays for the workspace.
+/// It takes nobody's access away, and it can pass.
+pub fn suspended(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Denied>()
+        .is_some_and(|denied| denied.code == "payer_suspended")
 }
 
 /// ToolRelay could not be reached or is busy: the same may work later, but not
@@ -127,9 +139,12 @@ pub async fn problem(env: &Environment, reply: reqwest::Response) -> anyhow::Err
             "ToolRelay does not accept your sign-in; run `{}`",
             env.login()
         ),
-        403 => Denied(format!(
-            "you don't have access to that ({line}); ask an owner of the workspace for it"
-        ))
+        403 => Denied {
+            text: format!(
+                "you don't have access to that ({line}); ask an owner of the workspace for it"
+            ),
+            code,
+        }
         .into(),
         404 => anyhow::anyhow!(
             "ToolRelay did not find it ({line}); `{}` lists what you can mount",

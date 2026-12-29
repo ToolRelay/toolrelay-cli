@@ -214,17 +214,19 @@ offline_grace_secs = {OFFLINE_GRACE}
 }
 
 /// A drive token: read and write when `write` and the person may edit, else
-/// read only.
+/// read only. For a `running` mount a suspension is an error: with a token to
+/// read, the changes it has not sent would be refused for good.
 async fn drive_token(
     env: &Environment,
     client: &reqwest::Client,
     access: &str,
     device: &mut Device,
     write: bool,
+    running: bool,
 ) -> Result<MountToken> {
     if write {
         match device.mount_token(env, client, access, true).await {
-            Err(e) if api::denied(&e) => {}
+            Err(e) if api::denied(&e) && !(running && api::suspended(&e)) => {}
             other => return other,
         }
     }
@@ -416,8 +418,19 @@ struct Renewal<'a> {
 impl Renewal<'_> {
     /// Fetches and keeps the next drive token. A device that is refused is
     /// opened again before that counts: a new sign-in revokes and forgets the
-    /// one the mount holds. Another person's sign-in is [`OtherPerson`].
+    /// one the mount holds. Another person's sign-in is [`OtherPerson`]; a
+    /// suspension of the workspace's payer is [`Later`].
     async fn next(&mut self) -> Result<MountToken> {
+        self.renewed().await.map_err(|e| {
+            if api::suspended(&e) {
+                Later::new("ToolRelay suspended the owner of this workspace").into()
+            } else {
+                e
+            }
+        })
+    }
+
+    async fn renewed(&mut self) -> Result<MountToken> {
         let access = auth::access_token(self.env, self.client).await?;
         if auth::person(&access)? != self.person {
             return Err(OtherPerson.into());
@@ -435,7 +448,7 @@ impl Renewal<'_> {
             }
         }
         let mut device = Device::open(env, client, &access, self.workspace, self.name).await?;
-        let token = drive_token(env, client, &access, &mut device, self.write).await?;
+        let token = drive_token(env, client, &access, &mut device, self.write, true).await?;
         self.keep(&token)?;
         self.device = Some(device);
         Ok(token)
@@ -500,7 +513,7 @@ pub async fn mount(
     let mut device = Device::open(env, client, &access, workspace, name)
         .await
         .context(NOT_MOUNTED)?;
-    let token = drive_token(env, client, &access, &mut device, !read_only)
+    let token = drive_token(env, client, &access, &mut device, !read_only, false)
         .await
         .context(NOT_MOUNTED)?;
     let mut renewal = Renewal {
@@ -837,13 +850,22 @@ mod tests {
 
     /// A server that gives drive tokens to the one device in the returned
     /// cell, the last one enrolled; each token is due for renewal in a second.
-    async fn server() -> (Environment, Arc<Mutex<String>>) {
+    /// While the other cell holds a code, one to write is refused with it.
+    async fn server() -> (Environment, Arc<Mutex<String>>, Arc<Mutex<&'static str>>) {
         let active = Arc::new(Mutex::new(String::new()));
-        let held = active.clone();
+        let refusal = Arc::new(Mutex::new(""));
+        let (held, refused) = (active.clone(), refusal.clone());
         let env = crate::fake::serve(move |head, body| {
             let mut active = held.lock().unwrap();
             let path = head.split(' ').nth(1).unwrap();
-            if path.ends_with("/capabilities") {
+            if path.contains("/capabilities/identity/") {
+                let expires_unix = store::now() + 30 * 86_400;
+                let lease = serde_json::json!({
+                    "version": 1, "expires_unix": expires_unix, "status": "active",
+                });
+                let value = serde_json::json!({"value": {"value": lease}});
+                (200, value.to_string())
+            } else if path.ends_with("/capabilities") {
                 let body: serde_json::Value = serde_json::from_str(body).unwrap();
                 if body["change"]["action"] == "enroll_device" {
                     *active = body["key"].as_str().unwrap().to_owned();
@@ -857,10 +879,15 @@ mod tests {
                 }
             } else {
                 assert!(path.ends_with("/drive/mount-token"), "{path}");
+                let write = body == r#"{"write":true}"#;
+                let code = *refused.lock().unwrap();
+                if write && !code.is_empty() {
+                    return (403, format!(r#"{{"code":"{code}"}}"#));
+                }
                 let expires_at = store::now() + RENEW_BEFORE + 1;
                 let token = serde_json::json!({
                     "token": format!("of {active}"), "expires_at": expires_at,
-                    "drive": Uuid::nil(), "write": true, "endpoint": "https://drive",
+                    "drive": Uuid::nil(), "write": write, "endpoint": "https://drive",
                     "storage": {
                         "bucket": "b", "region": "r", "root": "data", "access_key_id": "k",
                         "secret_access_key": "s", "session_token": "t", "expires_at": expires_at,
@@ -870,7 +897,44 @@ mod tests {
             }
         })
         .await;
-        (env, active)
+        (env, active, refusal)
+    }
+
+    #[tokio::test]
+    async fn a_suspension_gives_a_running_mount_no_token_that_parks_its_unsent_changes() {
+        let test = "mount::tests::a_suspension_gives_a_running_mount_no_token_that_parks_its_unsent_changes";
+        let Some(home) = crate::fake::own_home(test) else {
+            return;
+        };
+        let (env, _, refusal) = server().await;
+        let client = reqwest::Client::new();
+        let mut renewal = Renewal {
+            env: &env,
+            client: &client,
+            workspace: Uuid::from_u128(7),
+            person: Uuid::from_u128(1),
+            name: "me",
+            write: true,
+            device: None,
+            token_file: home.join("token"),
+            credentials_file: home.join("storage.json"),
+        };
+        sign_in(&env, 1);
+        assert!(renewal.next().await.unwrap().write);
+        let kept = || ["token", "storage.json"].map(|f| std::fs::read(home.join(f)).unwrap());
+        let before = kept();
+        *refusal.lock().unwrap() = "payer_suspended";
+        // With the device it holds, and with the one it opens again.
+        for _ in 0..2 {
+            let error = renewal.next().await.unwrap_err();
+            assert!(error.is::<Later>() && !api::denied(&error), "{error:#}");
+            assert_eq!(kept(), before);
+        }
+        *refusal.lock().unwrap() = "";
+        assert!(renewal.next().await.unwrap().write);
+        // A role that was lowered is another matter.
+        *refusal.lock().unwrap() = "authorization_denied";
+        assert!(!renewal.next().await.unwrap().write);
     }
 
     #[tokio::test]
@@ -879,7 +943,7 @@ mod tests {
         let Some(home) = crate::fake::own_home(test) else {
             return;
         };
-        let (env, active) = server().await;
+        let (env, active, _) = server().await;
         let client = reqwest::Client::new();
         let mut renewal = Renewal {
             env: &env,
@@ -920,7 +984,7 @@ exit 1
 ";
         store::write_private(&daemon, script.as_bytes()).unwrap();
         std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (env, active) = server().await;
+        let (env, active, _) = server().await;
         let client = reqwest::Client::new();
         sign_in(&env, 1);
         let (dir, workspace) = (home.join("drive"), Uuid::from_u128(7));

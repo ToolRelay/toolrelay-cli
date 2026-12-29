@@ -224,10 +224,13 @@ impl Event {
                 .as_str()
                 .map(crate::printable)
                 .context(Unanswered),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(api::Denied(format!(
-                "ToolRelay does not take events from this computer ({line}); check that you are \
-                 still a member of the workspace"
-            ))
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(api::Denied {
+                text: format!(
+                    "ToolRelay does not take events from this computer ({line}); check that you \
+                     are still a member of the workspace"
+                ),
+                code: code.to_owned(),
+            }
             .into()),
             StatusCode::NOT_FOUND => bail!(
                 "ToolRelay {} has no such workspace or takes no events from computers yet ({line})",
