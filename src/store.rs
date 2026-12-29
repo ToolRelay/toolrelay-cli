@@ -59,6 +59,27 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Waits for the file `name` of the program's directory and takes it from every
+/// other process and task that asks for it. Free when it is dropped.
+pub async fn lock(name: &str) -> Result<std::fs::File> {
+    let path = home()?.join(name);
+    let shown = path.display().to_string();
+    let taken = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+        let file = std::fs::File::create(&path)?;
+        file.lock().map(|()| file)
+    });
+    taken
+        .await?
+        .with_context(|| format!("could not lock {shown}"))
+}
+
+/// Held from reading the sign-in to writing or forgetting it: a renewal that
+/// waits for its answer would else undo a sign-in or a sign-out meanwhile.
+pub async fn lock_credentials() -> Result<std::fs::File> {
+    lock("credentials.lock").await
+}
+
 pub fn load_credentials() -> Result<Option<Credentials>> {
     let path = home()?.join("credentials.json");
     match std::fs::read(&path) {

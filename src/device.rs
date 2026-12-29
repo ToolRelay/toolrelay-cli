@@ -214,16 +214,6 @@ fn public_key(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
 }
 
-/// Taken by a process that reads, renews or enrolls this computer's devices,
-/// so two that start at once enroll one device. Free when it is dropped.
-fn lock(home: &Path) -> Result<std::fs::File> {
-    let path = home.join("devices.lock");
-    let taken = std::fs::create_dir_all(home)
-        .and_then(|()| std::fs::File::create(&path))
-        .and_then(|file| file.lock().map(|()| file));
-    taken.with_context(|| format!("could not lock {}", path.display()))
-}
-
 fn unreadable(path: &Path) -> String {
     format!(
         "{} is damaged; run `toolrelay login --env <environment>` to replace this computer's device",
@@ -316,7 +306,8 @@ impl Device {
     ) -> Result<Device> {
         let home = store::home()?;
         let path = dir(&home, env).join(format!("{workspace}.json"));
-        let _lock = tokio::task::spawn_blocking(move || lock(&home)).await??;
+        // Two that start at once enroll one device.
+        let _lock = store::lock("devices.lock").await?;
         if let Some(mut device) = Device::held(env, workspace)?
             && device.renew(env, client, access).await?
         {
