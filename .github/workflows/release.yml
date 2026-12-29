@@ -138,4 +138,12 @@ jobs:
             (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           done
       - run: gh release upload "v$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 install.sh --repo "$GITHUB_REPOSITORY" --clobber
-      - run: gh release edit "v$VERSION" --draft=false --repo "$GITHUB_REPOSITORY"
+      # GitHub makes whatever is published last the latest release, which
+      # install.sh installs: not a failed older release that is run again.
+      - name: Publish the draft
+        run: |
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+          newest=$(printf '%s\n' "$published" "v$VERSION" | sort -V | tail -1)
+          latest=false
+          [ "$newest" != "v$VERSION" ] || latest=true
+          gh release edit "v$VERSION" --draft=false --latest="$latest" --repo "$GITHUB_REPOSITORY"
