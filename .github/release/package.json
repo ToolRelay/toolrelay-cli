@@ -1,0 +1,7 @@
+{
+  "name": "toolrelay-cli-release",
+  "private": true,
+  "dependencies": {
+    "semantic-release": "25.0.9"
+  }
+}
