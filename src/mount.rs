@@ -573,10 +573,11 @@ pub async fn mount(
     );
     let mut daemon = tokio::process::Command::new(drived()?);
     // Its own process group: a Ctrl-C reaches it once, from `end`. A second
-    // signal ends its wait for the unmount. Closing the terminal leaves it
-    // running, until `toolrelay drive unmount`.
+    // signal ends its wait for the unmount.
     #[cfg(unix)]
     daemon.process_group(0);
+    // From before the daemon starts: this command line never ends without it.
+    let mut ended = Ended::new()?;
     let mut child = daemon
         .arg(transport)
         .arg("--config")
@@ -613,6 +614,12 @@ pub async fn mount(
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("Unmounting; unsent changes are sent first.");
                 return end(&mut child, &state, &mount_name).await;
+            }
+            // Nobody reads what this prints any more. The daemon sends what
+            // waits and unmounts by itself.
+            () = ended.recv() => {
+                stop(&mut child).await;
+                return Ok(());
             }
             () = tokio::time::sleep(Duration::from_secs(LOOK_EVERY)) => {
                 if !schedule.due(store::now(), store::signed_in_at()) {
@@ -714,6 +721,38 @@ fn say_unsent(state: &Path, name: &str) -> Result<()> {
         eprintln!("{PARKED}:{}", listed(&left.parked));
     }
     Ok(())
+}
+
+/// The signals that end this command line: its terminal was closed (SIGHUP), or
+/// something stops it (SIGTERM).
+#[cfg(unix)]
+struct Ended(tokio::signal::unix::Signal, tokio::signal::unix::Signal);
+#[cfg(unix)]
+impl Ended {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self(
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::terminate())?,
+        ))
+    }
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.0.recv() => {}
+            _ = self.1.recv() => {}
+        }
+    }
+}
+#[cfg(not(unix))]
+struct Ended;
+#[cfg(not(unix))]
+impl Ended {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+    async fn recv(&mut self) {
+        std::future::pending().await
+    }
 }
 
 /// Asks the daemon to stop as SIGTERM does: it drains its journal (up to 30 s)

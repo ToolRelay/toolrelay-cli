@@ -24,7 +24,7 @@ toolrelay workspaces                         # the workspaces you can mount
 toolrelay drive mount "My workspace" ~/tr    # mount at an empty folder; Ctrl-C unmounts
 toolrelay drive mount <workspace-id> ~/tr --read-only
 toolrelay devices                            # the computers that mount your workspaces
-toolrelay drive unmount ~/tr                 # after closing the terminal of a mount
+toolrelay drive unmount ~/tr                 # from another terminal; closing the mount's own does it too
 toolrelay event emit <workspace-id> build.done --data '{"ok": true}'
 toolrelay export drive "My workspace" ~/export     # its files, links, versions and history
 toolrelay export workspace "My workspace" ~/export # with its settings and activity
