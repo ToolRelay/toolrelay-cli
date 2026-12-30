@@ -11,7 +11,8 @@ set -eu
 repo="ToolRelay/toolrelay-cli"
 bin="${TOOLRELAY_BIN:-$HOME/.local/bin}"
 
-fail() { echo "toolrelay install: $*" >&2; exit 1; }
+# Everything that can fail through here comes before the first installed file.
+fail() { echo "toolrelay install: $*. Nothing was installed." >&2; exit 1; }
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target="x86_64-unknown-linux-gnu" ;;
@@ -30,7 +31,8 @@ if [ -n "${TOOLRELAY_VERSION:-}" ]; then
   version="${TOOLRELAY_VERSION#v}"
 else
   # The latest release's tag, from the redirect of /releases/latest.
-  latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
+  latest=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") ||
+    fail "could not reach GitHub; check your connection and try again"
   version="${latest##*/v}"
   [ -n "$version" ] && [ "$version" != "$latest" ] || fail "could not find the latest release"
 fi
@@ -41,11 +43,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading toolrelay $version for $target"
-curl -fsSL -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || fail "download failed"
-curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$base/$name.tar.gz.sha256" || fail "checksum download failed"
+curl -fsSL -o "$tmp/$name.tar.gz" "$base/$name.tar.gz" || fail "could not download toolrelay $version for $target; check the version and your connection"
+curl -fsSL -o "$tmp/$name.tar.gz.sha256" "$base/$name.tar.gz.sha256" || fail "could not download the checksum; try again"
 expected=$(cut -d' ' -f1 "$tmp/$name.tar.gz.sha256")
 actual=$(cd "$tmp" && $sum "$name.tar.gz" | cut -d' ' -f1)
-[ "$expected" = "$actual" ] || fail "checksum mismatch: the download is not the released archive"
+[ "$expected" = "$actual" ] || fail "checksum mismatch: the download is not the released archive; try again"
 
 tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 mkdir -p "$bin"
@@ -61,4 +63,6 @@ esac
 if [ "$(uname -s)" = "Linux" ] && ! command -v fusermount3 > /dev/null && ! command -v fusermount > /dev/null; then
   echo "Mounting needs FUSE: install the fuse3 package (for example: sudo apt install fuse3)."
 fi
-echo "Next: toolrelay login, then toolrelay drive mount <workspace> <empty folder>"
+echo "Production does not accept command-line sign-in yet, so use the preview."
+echo "Next: toolrelay login --env preview"
+echo "Then: toolrelay drive mount <workspace> <empty folder> --env preview"

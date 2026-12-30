@@ -1,12 +1,14 @@
 name: release
 
 # Every push to main is a merged pull request. semantic-release decides the
-# version from the commit messages (always a patch bump) and creates the
-# tag and the GitHub Release; each system's archive is then built and attached:
-# `toolrelay` and the `palimp-drived` of the version in PALIMP_VERSION, which
-# this repository reads from ToolRelay's private release-artifacts bucket
-# through an OIDC role only its main branch can assume (decision 0035). No
-# secret is stored here.
+# version from the commit messages (always a patch bump) and creates the tag and
+# a draft of the GitHub Release, which nobody downloads. `toolrelay` is built for
+# each system by jobs that can only read: they run the code of its libraries.
+# `publish` runs none of it. It packs each program with the `palimp-drived` of the
+# version in PALIMP_VERSION, which this repository reads from ToolRelay's private
+# release-artifacts bucket through an OIDC role only its main branch can assume
+# (decision 0035) and checks against PALIMP_SHA256, attaches the archives and
+# publishes the draft once every file is there. No secret is stored here.
 on:
   push:
     branches: [main]
@@ -23,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: write # the tag and the draft
     outputs:
       published: ${{ steps.semantic.outputs.published }}
       version: ${{ steps.semantic.outputs.version }}
@@ -35,12 +37,24 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
+      # Before anything is published: a missing hash would leave a release without archives.
+      - name: Check that palimp-drived is pinned for every system
+        run: |
+          palimp=$(tr -d ' \n' < PALIMP_VERSION)
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            file="palimp-drived/v$palimp/$target/palimp-drived"
+            grep -qE "^[0-9a-f]{64}  $file\$" PALIMP_SHA256 || { echo "PALIMP_SHA256 has no $file" >&2; exit 1; }
+          done
+      # The versions of .github/release/package-lock.json, without running any
+      # package's install script. To renew them, change the version in
+      # package.json and run `npm install --package-lock-only` there.
+      - run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/release
       - id: semantic
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           before=$(git tag --list 'v*' | sort -V | tail -1)
-          npx --yes semantic-release@25.0.9
+          .github/release/node_modules/.bin/semantic-release
           git fetch --tags --quiet
           after=$(git tag --list 'v*' | sort -V | tail -1)
           if [ -n "$after" ] && [ "$after" != "$before" ]; then
@@ -54,9 +68,6 @@ jobs:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    permissions:
-      contents: write # attaches the archive
-      id-token: write # the artifacts role
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +77,6 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin }
     env:
       VERSION: ${{ needs.release.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -77,6 +87,31 @@ jobs:
           sed -i.bak 's/^version = ".*"/version = "'"$VERSION"'"/' Cargo.toml && rm Cargo.toml.bak
           cargo update --workspace
       - run: cargo build --release --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: target/release/toolrelay
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [release, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # attaches the files and publishes the draft
+      id-token: write # the artifacts role
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # One directory for each system, named by its target.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: built
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.ARTIFACTS_ROLE_ARN }}
@@ -86,32 +121,29 @@ jobs:
           BUCKET: ${{ vars.ARTIFACTS_BUCKET }}
         run: |
           palimp=$(tr -d ' \n' < PALIMP_VERSION)
-          name="toolrelay-$VERSION-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          src="s3://$BUCKET/palimp-drived/v$palimp/${{ matrix.target }}"
-          aws s3 cp --only-show-errors "$src/palimp-drived" "dist/$name/palimp-drived"
-          aws s3 cp --only-show-errors "$src/palimp-drived.sha256" dist/palimp-drived.sha256
-          expected=$(cut -d' ' -f1 dist/palimp-drived.sha256)
-          if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
-          actual=$($sum "dist/$name/palimp-drived" | cut -d' ' -f1)
-          [ "$expected" = "$actual" ] || { echo "palimp-drived checksum differs" >&2; exit 1; }
-          cp target/release/toolrelay README.md "dist/$name/"
-          chmod +x "dist/$name/toolrelay" "dist/$name/palimp-drived"
-          cd dist
-          tar -czf "$name.tar.gz" "$name"
-          $sum "$name.tar.gz" > "$name.tar.gz.sha256"
-          gh release upload "v$VERSION" "$name.tar.gz" "$name.tar.gz.sha256" --repo "$GITHUB_REPOSITORY" --clobber
-
-  installer:
-    needs: release
-    if: needs.release.outputs.published == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: gh release upload "v${{ needs.release.outputs.version }}" install.sh --repo "$GITHUB_REPOSITORY" --clobber
+          mkdir dist
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            name="toolrelay-$VERSION-$target"
+            mkdir "dist/$name"
+            file="palimp-drived/v$palimp/$target/palimp-drived"
+            aws s3 cp --only-show-errors "s3://$BUCKET/$file" "dist/$name/palimp-drived"
+            # The bucket is not asked what the file should be: PALIMP_SHA256 says it.
+            expected=$(awk -v file="$file" '$2 == file { print $1 }' PALIMP_SHA256)
+            [ -n "$expected" ] || { echo "PALIMP_SHA256 has no $file" >&2; exit 1; }
+            echo "$expected  dist/$name/palimp-drived" | sha256sum --check --strict
+            cp "built/$target/toolrelay" README.md "dist/$name/"
+            # An artifact does not keep the mode of a file.
+            chmod +x "dist/$name/toolrelay" "dist/$name/palimp-drived"
+            tar -czf "dist/$name.tar.gz" -C dist "$name"
+            (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
+      - run: gh release upload "v$VERSION" dist/*.tar.gz dist/*.tar.gz.sha256 install.sh --repo "$GITHUB_REPOSITORY" --clobber
+      # GitHub makes whatever is published last the latest release, which
+      # install.sh installs: not a failed older release that is run again.
+      - name: Publish the draft
+        run: |
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+          newest=$(printf '%s\n' "$published" "v$VERSION" | sort -V | tail -1)
+          latest=false
+          [ "$newest" != "v$VERSION" ] || latest=true
+          gh release edit "v$VERSION" --draft=false --latest="$latest" --repo "$GITHUB_REPOSITORY"
